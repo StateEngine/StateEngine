@@ -172,8 +172,9 @@ pub(crate) struct Inbox {
     pub(crate) ids: Vec<se_types::MessageId>,
     pub(crate) cursor: se_types::Cursor,
     pub(crate) complete: bool,
-    /// Pending mail, listed or not, was sent after the checked `after` cursor
-    /// (or there is no cursor). Unrelated commits move `cursor`, never this.
+    /// Pending mail was sent after the checked `after` cursor (or there is no
+    /// cursor); the listing then includes it. Unrelated commits move `cursor`,
+    /// never this.
     pub(crate) sent_after: bool,
 }
 
@@ -185,28 +186,43 @@ fn read_inbox(
     let checked = after
         .map(|after| check_wait_cursor(read, after))
         .transpose()?;
-    let page = read
-        .mail_pending(
-            agent.clone(),
-            crate::read_budget(None, 32, 262_144, Duration::from_secs(1)),
-        )
-        .map_err(|e| store_error(&e))?;
+    let oldest = pending_page(read, agent, None)?;
+    let complete = oldest.window().complete();
+    // A backlog larger than one page lists the mail sent after the caller's
+    // cursor instead, so newer mail is never hidden behind older unread mail.
+    let (page, sent_after) = match &checked {
+        None => (oldest, true),
+        Some(checked) if complete => {
+            let newer = oldest
+                .items()
+                .iter()
+                .any(|item| item.sent.sequence() > checked.sequence());
+            (oldest, newer)
+        }
+        Some(checked) => {
+            let newer = pending_page(read, agent, Some(checked))?;
+            if newer.items().is_empty() {
+                (oldest, false)
+            } else {
+                (newer, true)
+            }
+        }
+    };
     let window = page.window().fields().ok_or_else(|| {
         se_core::scope::unreadable("mail wait", "the query has no measured window")
     })?;
-    if page.items().is_empty() && !page.window().complete() {
-        return Err(se_core::scope::unreadable(
-            "mail wait",
-            "an empty incomplete page is not an empty inbox",
-        ));
-    }
-    let complete = page.window().complete();
-    // An incomplete page ends at its last listed message, so the cursor never
-    // passes mail this reply did not list and a later wait still sees it.
+    // An incomplete listing ends at its last listed message, so the cursor
+    // never passes mail this reply did not list, and never moves back past
+    // the caller's own cursor.
     let through = match page.items().last() {
-        Some(last) if !complete => last.sent.sequence(),
+        Some(last) if !page.window().complete() => last.sent.sequence(),
         _ => window.to.get(),
-    };
+    }
+    .max(
+        checked
+            .as_ref()
+            .map_or(0, se_store::StorePosition::sequence),
+    );
     let info = read.info();
     let cursor = read
         .mail_cursor(&MailThrough {
@@ -220,12 +236,6 @@ fn read_inbox(
         .iter()
         .map(|item| item.message.clone())
         .collect();
-    let sent_after = match &checked {
-        None => true,
-        Some(checked) => {
-            newest_pending_sent(read, agent)?.is_some_and(|sent| sent > checked.sequence())
-        }
-    };
     // The same bound as the encoded wait reply's IDs, cursor and completeness.
     let encoded = serde_json::to_vec(&serde_json::json!({
         "ids": ids,
@@ -281,30 +291,31 @@ impl AdmissionContext {
     }
 }
 
-/// A wait cursor must decode as a checked position for this recipient scope:
-/// a malformed, other-store, other-scope or beyond-head token is refused
-/// instead of echoed back. The scope is bound; the position itself is not.
-/// The newest pending message's position, read on its own so that mail past
-/// the capped oldest-first page still decides freshness.
-fn newest_pending_sent(
+/// One bounded oldest-first page of the recipient's pending mail, optionally
+/// only mail sent after `after`.
+fn pending_page(
     read: &mut se_store::SqliteSnapshot,
     agent: &se_types::AgentId,
-) -> Result<Option<u64>> {
-    let page = read
-        .mail_pending_newest(
-            agent.clone(),
-            crate::read_budget(None, 1, 262_144, Duration::from_secs(1)),
-        )
-        .map_err(|e| store_error(&e))?;
+    after: Option<&se_store::StorePosition>,
+) -> Result<se_types::Page<se_store::MessageRecord>> {
+    let budget = crate::read_budget(None, 32, 262_144, Duration::from_secs(1));
+    let page = match after {
+        None => read.mail_pending(agent.clone(), budget),
+        Some(after) => read.mail_pending_after(agent.clone(), after, budget),
+    }
+    .map_err(|e| store_error(&e))?;
     if page.items().is_empty() && !page.window().complete() {
         return Err(se_core::scope::unreadable(
             "mail wait",
             "an empty incomplete page is not an empty inbox",
         ));
     }
-    Ok(page.items().first().map(|item| item.sent.sequence()))
+    Ok(page)
 }
 
+/// A wait cursor must decode as a checked position for this recipient scope:
+/// a malformed, other-store, other-scope or beyond-head token is refused
+/// instead of echoed back. The scope is bound; the position itself is not.
 fn check_wait_cursor(
     read: &se_store::SqliteSnapshot,
     after: &se_types::Cursor,

@@ -51,12 +51,13 @@ pub trait MailSnapshot: Snapshot {
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>>;
 
-    /// The same pending mail, newest sent first. A wait reads one record to
-    /// decide whether anything arrived after its cursor, whatever its capped
-    /// oldest-first page shows.
-    fn mail_pending_newest(
+    /// The same pending mail, limited to mail sent after `after`. A wait lists
+    /// it when the recipient's backlog is larger than one page, so mail newer
+    /// than its cursor is never hidden behind older unread mail.
+    fn mail_pending_after(
         &mut self,
         recipient: AgentId,
+        after: &StorePosition,
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>>;
 

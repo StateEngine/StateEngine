@@ -108,15 +108,22 @@ impl crate::mail::MailSnapshot for SqliteSnapshot {
         recipient: AgentId,
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>> {
-        self.pending_mail(recipient, budget, MailDirection::OldestFirst)
+        self.pending_mail(recipient, budget, 0)
     }
 
-    fn mail_pending_newest(
+    fn mail_pending_after(
         &mut self,
         recipient: AgentId,
+        after: &StorePosition,
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>> {
-        self.pending_mail(recipient, budget, MailDirection::NewestFirst)
+        if !after.belongs(&self.info) {
+            return Err(fail(
+                StoreErrorCode::CursorStale,
+                "pending mail boundary belongs to another store incarnation",
+            ));
+        }
+        self.pending_mail(recipient, budget, after.sequence())
     }
 
     fn mail_unread(
@@ -144,6 +151,7 @@ impl crate::mail::MailSnapshot for SqliteSnapshot {
             budget,
             false,
             true,
+            0,
         )
     }
 
@@ -380,7 +388,7 @@ impl SqliteSnapshot {
         &mut self,
         recipient: AgentId,
         budget: ReadBudget,
-        direction: MailDirection,
+        floor: u64,
     ) -> StoreResult<Page<MessageRecord>> {
         if !matches!((&self.scope.admission.actor, &self.scope.visibility),
             (Actor::Agent(actor), Visibility::SelfOnly(visible)) if *actor == recipient && *visible == recipient)
@@ -397,11 +405,12 @@ impl SqliteSnapshot {
                 kind: None,
                 unread_only: true,
                 full_body: false,
-                direction,
+                direction: MailDirection::OldestFirst,
             },
             budget,
             true,
             false,
+            floor,
         )
     }
 }
