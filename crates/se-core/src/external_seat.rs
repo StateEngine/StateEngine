@@ -147,7 +147,9 @@ pub fn resolve<R: Snapshot>(
             None if complete => {
                 return Err(SeError::invalid(
                     "external seat agent",
-                    "an existing active agent in this project",
+                    &format!(
+                        "an existing active agent in this project, but none is named `{selector}`. Check the project and name with `se agent list`, or register a seat with `se agent add <name> --external`"
+                    ),
                 ));
             }
             None => break,

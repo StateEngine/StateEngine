@@ -162,6 +162,7 @@ fn read_mail_page(
         ids: inbox.ids,
         cursor: inbox.cursor,
         complete: inbox.complete,
+        sent_after: inbox.sent_after,
     });
     super::super::executor::close_read(result, read.close())
 }
@@ -171,6 +172,9 @@ pub(crate) struct Inbox {
     pub(crate) ids: Vec<se_types::MessageId>,
     pub(crate) cursor: se_types::Cursor,
     pub(crate) complete: bool,
+    /// Some listed mail was sent after the checked `after` cursor (or there is
+    /// no cursor). Unrelated commits move `cursor`, never this.
+    pub(crate) sent_after: bool,
 }
 
 fn read_inbox(
@@ -178,9 +182,9 @@ fn read_inbox(
     agent: &se_types::AgentId,
     after: Option<&se_types::Cursor>,
 ) -> Result<Inbox> {
-    if let Some(after) = after {
-        check_wait_cursor(read, after)?;
-    }
+    let checked = after
+        .map(|after| check_wait_cursor(read, after))
+        .transpose()?;
     let page = read
         .mail_pending(
             agent.clone(),
@@ -209,6 +213,11 @@ fn read_inbox(
         .iter()
         .map(|item| item.message.clone())
         .collect();
+    let sent_after = checked.is_none_or(|checked| {
+        page.items()
+            .iter()
+            .any(|item| item.sent.sequence() > checked.sequence())
+    });
     let complete = page.window().complete();
     // The same bound as the encoded wait reply's IDs, cursor and completeness.
     let encoded = serde_json::to_vec(&serde_json::json!({
@@ -228,6 +237,7 @@ fn read_inbox(
         ids,
         cursor,
         complete,
+        sent_after,
     })
 }
 
@@ -267,9 +277,12 @@ impl AdmissionContext {
 /// A wait cursor must decode as a checked position for this recipient scope:
 /// a malformed, other-store, other-scope or beyond-head token is refused
 /// instead of echoed back. The scope is bound; the position itself is not.
-fn check_wait_cursor(read: &se_store::SqliteSnapshot, after: &se_types::Cursor) -> Result<()> {
+fn check_wait_cursor(
+    read: &se_store::SqliteSnapshot,
+    after: &se_types::Cursor,
+) -> Result<se_store::StorePosition> {
     match read.cursor_position(after, se_store::PositionPurpose::Checked) {
-        Ok(_) => Ok(()),
+        Ok(position) => Ok(position),
         Err(error)
             if matches!(
                 error.code,

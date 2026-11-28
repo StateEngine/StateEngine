@@ -4,6 +4,24 @@
 use super::*;
 
 impl AdmissionContext {
+    /// Only an operation request narrows to a seat. A dedicated route (seat
+    /// control, event subscription, adoption, remote Owner, hook) never reads
+    /// `--as`, so carrying one fails closed instead of running as the Owner.
+    pub(in crate::runtime) fn refuse_act_as_off_operation(
+        selections: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let act_as = selections
+            .and_then(|selections| selections.get("act_as"))
+            .is_some_and(|value| !value.is_null());
+        if act_as {
+            return Err(SeError::invalid(
+                "--as",
+                "a seat command (whoami, msg list|read|ack|dismiss|send, working-state, session publish-turn, atlas inspect|find|changes); this request runs as the Owner or its session, so drop --as",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_selections(
         &self,
         admission: &mut Admission,
