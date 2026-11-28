@@ -399,6 +399,65 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn decode_host_frames(
+    sock_in: &mut Vec<u8>,
+    pty_in: &mut Vec<u8>,
+    master_fd: i32,
+) -> std::result::Result<bool, ()> {
+    let mut consumed = 0;
+    let mut saw_eof = false;
+    while sock_in.len().saturating_sub(consumed) >= 5 {
+        let tag = sock_in[consumed];
+        let len = u32::from_be_bytes([
+            sock_in[consumed + 1],
+            sock_in[consumed + 2],
+            sock_in[consumed + 3],
+            sock_in[consumed + 4],
+        ]) as usize;
+        if len > PTY_BRIDGE_MAX_CHUNK {
+            return Err(());
+        }
+        let total = 5 + len;
+        if sock_in.len().saturating_sub(consumed) < total {
+            break;
+        }
+        let payload = &sock_in[consumed + 5..consumed + total];
+        match tag {
+            PTY_BRIDGE_TAG_DATA => pty_in.extend_from_slice(payload),
+            PTY_BRIDGE_TAG_RESIZE if payload.len() == 4 => {
+                let cols = u16::from_be_bytes([payload[0], payload[1]]).max(1);
+                let rows = u16::from_be_bytes([payload[2], payload[3]]).max(1);
+                let _ = se_proc::pty_bridge::set_winsize(master_fd, cols, rows);
+            }
+            PTY_BRIDGE_TAG_EOF => {
+                saw_eof = true;
+                consumed += total;
+                break;
+            }
+            _ => {}
+        }
+        consumed += total;
+    }
+    if consumed > 0 {
+        sock_in.drain(..consumed);
+    }
+    Ok(saw_eof)
+}
+
+fn flush_nonblocking(writer: &mut impl Write, buf: &mut Vec<u8>) -> bool {
+    match writer.write(buf) {
+        Ok(0) => false,
+        Ok(n) => {
+            buf.drain(..n);
+            true
+        }
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
+}
+
 fn pump_loop(
     mut master: File,
     mut stream: UnixStream,
@@ -407,40 +466,80 @@ fn pump_loop(
     viewer_disconnected: &AtomicBool,
     wake: Option<&Arc<super::events::Wake>>,
 ) {
+    const HIGH_WATER: usize = 64 * 1024;
     let master_fd = master.as_raw_fd();
     let stream_fd = stream.as_raw_fd();
-    let mut pty_buf = vec![0u8; PTY_BRIDGE_MAX_CHUNK];
-    let mut frame_buf = Vec::with_capacity(4096);
+    let mut read_buf = vec![0u8; PTY_BRIDGE_MAX_CHUNK];
+    let mut pty_in = Vec::with_capacity(4096);
+    let mut sock_in = Vec::with_capacity(4096);
+    let mut sock_out = Vec::with_capacity(4096);
     let mut disconnected = false;
 
     while !cancel.load(Ordering::Acquire) {
         launcher.poll_reap();
-        let Ok((pty_ready, sock_ready)) = se_proc::pty_bridge::poll_two(master_fd, stream_fd, 50)
+        // Always poll `stream_fd` for POLLIN/HUP/ERR even when `pty_in` is
+        // backpressured so viewer close immediately triggers lifecycle teardown.
+        let Ok((pty_in_ready, pty_out_ready, sock_in_ready, sock_out_ready)) =
+            se_proc::pty_bridge::poll_two_events(
+                master_fd,
+                sock_out.len() < HIGH_WATER,
+                !pty_in.is_empty(),
+                stream_fd,
+                true,
+                !sock_out.is_empty(),
+                50,
+            )
         else {
             break;
         };
-        if pty_ready {
-            match master.read(&mut pty_buf) {
+        if pty_out_ready && !pty_in.is_empty() && !flush_nonblocking(&mut master, &mut pty_in) {
+            break;
+        }
+        if sock_out_ready && !sock_out.is_empty() && !flush_nonblocking(&mut stream, &mut sock_out)
+        {
+            disconnected = true;
+            break;
+        }
+        if pty_in_ready {
+            match master.read(&mut read_buf) {
                 Ok(0) => {
-                    let _ = se_proc::pty_bridge::write_frame_cancellable(
-                        &mut stream,
-                        PTY_BRIDGE_TAG_EOF,
-                        &[],
-                        cancel,
-                    );
+                    se_proc::pty_bridge::push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
+                    let _ = flush_nonblocking(&mut stream, &mut sock_out);
                     break;
                 }
                 Ok(n) => {
-                    if se_proc::pty_bridge::write_frame_cancellable(
-                        &mut stream,
+                    se_proc::pty_bridge::push_frame(
+                        &mut sock_out,
                         PTY_BRIDGE_TAG_DATA,
-                        &pty_buf[..n],
-                        cancel,
-                    )
-                    .is_err()
-                    {
-                        disconnected = true;
-                        break;
+                        &read_buf[..n],
+                    );
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => {
+                    se_proc::pty_bridge::push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
+                    let _ = flush_nonblocking(&mut stream, &mut sock_out);
+                    break;
+                }
+            }
+        }
+        if sock_in_ready {
+            match stream.read(&mut read_buf) {
+                Ok(0) => {
+                    disconnected = true;
+                    break;
+                }
+                Ok(n) => {
+                    sock_in.extend_from_slice(&read_buf[..n]);
+                    match decode_host_frames(&mut sock_in, &mut pty_in, master_fd) {
+                        Ok(true) | Err(()) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Ok(false) => {}
                     }
                 }
                 Err(e)
@@ -449,41 +548,9 @@ fn pump_loop(
                         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                     ) => {}
                 Err(_) => {
-                    let _ = se_proc::pty_bridge::write_frame_cancellable(
-                        &mut stream,
-                        PTY_BRIDGE_TAG_EOF,
-                        &[],
-                        cancel,
-                    );
-                    break;
-                }
-            }
-        }
-        if sock_ready {
-            match se_proc::pty_bridge::read_frame_cancellable(&mut stream, &mut frame_buf, cancel) {
-                Ok(Some(PTY_BRIDGE_TAG_DATA)) => {
-                    if !frame_buf.is_empty()
-                        && se_proc::pty_bridge::write_all_cancellable(
-                            master_fd,
-                            &mut master,
-                            &frame_buf,
-                            cancel,
-                        )
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                Ok(Some(PTY_BRIDGE_TAG_RESIZE)) if frame_buf.len() == 4 => {
-                    let cols = u16::from_be_bytes([frame_buf[0], frame_buf[1]]).max(1);
-                    let rows = u16::from_be_bytes([frame_buf[2], frame_buf[3]]).max(1);
-                    let _ = se_proc::pty_bridge::set_winsize(master_fd, cols, rows);
-                }
-                Ok(Some(PTY_BRIDGE_TAG_EOF)) | Ok(None) | Err(_) => {
                     disconnected = true;
                     break;
                 }
-                Ok(Some(_)) => {}
             }
         }
     }
@@ -499,197 +566,5 @@ fn pump_loop(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn desktop_env_allowlist_strips_host_and_provider_secrets() {
-        let input = vec![
-            (
-                OsString::from("WAYLAND_DISPLAY"),
-                OsString::from("wayland-0"),
-            ),
-            (OsString::from("DISPLAY"), OsString::from(":0")),
-            (
-                OsString::from("XDG_SESSION_TYPE"),
-                OsString::from("wayland"),
-            ),
-            (OsString::from("LC_CTYPE"), OsString::from("en_US.UTF-8")),
-            (OsString::from("SE_SESSION"), OsString::from("secret-token")),
-            (
-                OsString::from("ANTHROPIC_API_KEY"),
-                OsString::from("sk-fake"),
-            ),
-            (
-                OsString::from("OPENAI_API_KEY"),
-                OsString::from("sk-fake-2"),
-            ),
-        ];
-        let kept = desktop_env_allowlist(input);
-        let keys: Vec<String> = kept
-            .iter()
-            .map(|(k, _)| k.to_string_lossy().into_owned())
-            .collect();
-        assert!(keys.contains(&"WAYLAND_DISPLAY".to_owned()));
-        assert!(keys.contains(&"DISPLAY".to_owned()));
-        assert!(keys.contains(&"XDG_SESSION_TYPE".to_owned()));
-        assert!(keys.contains(&"LC_CTYPE".to_owned()));
-        assert!(!keys.contains(&"SE_SESSION".to_owned()));
-        assert!(!keys.contains(&"ANTHROPIC_API_KEY".to_owned()));
-        assert!(!keys.contains(&"OPENAI_API_KEY".to_owned()));
-    }
-
-    #[test]
-    fn poll_reap_launcher_reaps_exited_handoff_child_without_zombie()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
-        let mut slot = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while slot.is_some() && Instant::now() < deadline {
-            poll_reap_launcher(&mut slot);
-            if slot.is_some() {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        assert!(slot.is_none(), "handoff child was not reaped cleanly");
-        Ok(())
-    }
-
-    fn run_test_bridge_client(
-        sock_path: PathBuf,
-        good_token: [u8; 32],
-    ) -> std::result::Result<Vec<u8>, String> {
-        let cancel = AtomicBool::new(false);
-        let mut bad = UnixStream::connect(&sock_path).map_err(|e| e.to_string())?;
-        let mut bad_hs = [0u8; PTY_BRIDGE_HANDSHAKE_LEN];
-        bad_hs[0] = good_token[0] ^ 0xff;
-        bad_hs[32..34].copy_from_slice(&80u16.to_be_bytes());
-        bad_hs[34..36].copy_from_slice(&24u16.to_be_bytes());
-        bad.write_all(&bad_hs).map_err(|e| e.to_string())?;
-        drop(bad);
-
-        let mut conn = UnixStream::connect(&sock_path).map_err(|e| e.to_string())?;
-        let mut hs = [0u8; PTY_BRIDGE_HANDSHAKE_LEN];
-        hs[..32].copy_from_slice(&good_token);
-        hs[32..34].copy_from_slice(&132u16.to_be_bytes());
-        hs[34..36].copy_from_slice(&43u16.to_be_bytes());
-        conn.write_all(&hs).map_err(|e| e.to_string())?;
-
-        let mut resize = [0u8; 4];
-        resize[0..2].copy_from_slice(&100u16.to_be_bytes());
-        resize[2..4].copy_from_slice(&30u16.to_be_bytes());
-        se_proc::pty_bridge::write_frame_cancellable(
-            &mut conn,
-            PTY_BRIDGE_TAG_RESIZE,
-            &resize,
-            &cancel,
-        )
-        .map_err(|e| e.to_string())?;
-        se_proc::pty_bridge::write_frame_cancellable(
-            &mut conn,
-            PTY_BRIDGE_TAG_DATA,
-            b"hello-pty\n",
-            &cancel,
-        )
-        .map_err(|e| e.to_string())?;
-
-        let mut received = Vec::new();
-        let mut buf = Vec::new();
-        while let Some(tag) =
-            se_proc::pty_bridge::read_frame_cancellable(&mut conn, &mut buf, &cancel)
-                .map_err(|e| e.to_string())?
-        {
-            if tag == PTY_BRIDGE_TAG_DATA {
-                received.extend_from_slice(&buf);
-                if received.windows(10).any(|w| w == b"from-slave") {
-                    se_proc::pty_bridge::write_frame_cancellable(
-                        &mut conn,
-                        PTY_BRIDGE_TAG_EOF,
-                        &[],
-                        &cancel,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    break;
-                }
-            } else if tag == PTY_BRIDGE_TAG_EOF {
-                break;
-            }
-        }
-        Ok(received)
-    }
-
-    #[test]
-    fn pty_bridge_verifies_token_pumps_io_resizes_and_tears_down()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let pair = open_pty_pair()?;
-        let prepared = prepare_bridge_listener()?;
-        let sock_path = prepared.dir.path().join(PTY_BRIDGE_SOCK_FILE);
-        let token_path = prepared.dir.path().join(PTY_BRIDGE_TOKEN_FILE);
-        let token_hex = fs::read_to_string(&token_path)?;
-        assert_eq!(token_hex.len(), 64);
-
-        let client_sock = sock_path.clone();
-        let good_token = prepared.token;
-        let client = std::thread::spawn(move || run_test_bridge_client(client_sock, good_token));
-
-        let mut no_launcher = LauncherGuard(None);
-        let (stream, cols, rows) = accept_verified(
-            &prepared,
-            &mut no_launcher,
-            Instant::now() + Duration::from_secs(5),
-            "test",
-        )?;
-        assert_eq!((cols, rows), (132, 43));
-        se_proc::pty_bridge::set_winsize(pair.master.as_raw_fd(), cols, rows)?;
-        assert_eq!(
-            se_proc::pty_bridge::read_winsize(pair.slave.as_raw_fd())?,
-            (132, 43)
-        );
-        let _ = fs::remove_file(&token_path);
-        let _ = fs::remove_file(&sock_path);
-        assert!(!token_path.exists());
-        assert!(!sock_path.exists());
-
-        se_proc::pty_bridge::set_nonblocking(pair.master.as_raw_fd())?;
-        stream.set_nonblocking(true)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let disconnected = Arc::new(AtomicBool::new(false));
-        let pump_cancel = Arc::clone(&cancel);
-        let pump_disconnected = Arc::clone(&disconnected);
-        let master = pair.master;
-        let pump = std::thread::spawn(move || {
-            pump_loop(
-                master,
-                stream,
-                LauncherGuard(None),
-                &pump_cancel,
-                &pump_disconnected,
-                None,
-            );
-        });
-
-        let mut slave = pair.slave;
-        let mut line = [0u8; 64];
-        let n = slave.read(&mut line)?;
-        assert!(
-            std::str::from_utf8(&line[..n])?.contains("hello-pty"),
-            "slave did not receive bridged input"
-        );
-        assert_eq!(
-            se_proc::pty_bridge::read_winsize(slave.as_raw_fd())?,
-            (100, 30)
-        );
-        slave.write_all(b"from-slave\n")?;
-        slave.flush()?;
-
-        let got = client.join().map_err(|_| "client thread panicked")??;
-        assert!(got.windows(10).any(|w| w == b"from-slave"));
-        pump.join().map_err(|_| "pump thread panicked")?;
-        assert!(
-            disconnected.load(Ordering::Acquire),
-            "viewer EOF must signal lifecycle disconnect"
-        );
-        Ok(())
-    }
-}
+#[path = "../../tests/support/pty_bridge_tests.rs"]
+mod tests;

@@ -441,6 +441,15 @@ fn select_linux_with_resolver(
     }
 
     if !viewers.is_empty() {
+        if let Some(executable) = xterm_fallback {
+            let xterm = TerminalViewer::Cli {
+                executable,
+                kind: TerminalKind::Xterm,
+            };
+            if !viewers.contains(&xterm) {
+                viewers.push(xterm);
+            }
+        }
         let spec = if is_codex {
             WindowSpec::UnixPtyBridgeWithBackend {
                 slave_path: PathBuf::new(),
@@ -522,19 +531,21 @@ fn run_bounded_stdout(
     let mut eof = false;
     let mut exit_status = None;
     loop {
-        if !eof && buf.len() < MAX_BYTES {
+        if !eof {
             loop {
-                let cap = (MAX_BYTES - buf.len()).min(chunk.len());
-                if cap == 0 {
-                    eof = true;
-                    break;
-                }
-                match stdout.read(&mut chunk[..cap]) {
+                match stdout.read(&mut chunk) {
                     Ok(0) => {
                         eof = true;
                         break;
                     }
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > MAX_BYTES {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                    }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => {

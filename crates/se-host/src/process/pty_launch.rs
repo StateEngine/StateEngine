@@ -8,11 +8,7 @@ use crate::{ProviderTransport, client::lease::Deadline};
 use se_proc::{LaunchStart, LaunchTicket, PreparedLaunch, ProcessRuntime as _};
 use se_types::Result;
 #[cfg(unix)]
-use std::{
-    fs::File,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{fs::File, sync::Arc};
 
 pub(super) fn set_window_term_env(
     environment: &mut se_proc::Environment,
@@ -82,17 +78,31 @@ pub(super) fn resolve_window(selected: Option<SelectedWindow>) -> Result<Resolve
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn bind_and_start_bridge(
-    native: &se_proc::NativeProcessRuntime,
-    prepared: &PreparedLaunch,
+struct BridgeStartInput<'a> {
+    native: &'a se_proc::NativeProcessRuntime,
+    prepared: &'a PreparedLaunch,
     provider_pipes: bool,
-    viewers: &[super::window::TerminalViewer],
+    viewers: &'a [super::window::TerminalViewer],
     pair: super::pty_bridge::PtyPair,
-    agent_name: &str,
+    agent_name: &'a str,
     wake: Arc<super::events::Wake>,
     deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
+fn bind_and_start_bridge(
+    input: BridgeStartInput<'_>,
 ) -> Result<(super::pty_bridge::PtyBridgeHandle, Option<File>)> {
+    let BridgeStartInput {
+        native,
+        prepared,
+        provider_pipes,
+        viewers,
+        pair,
+        agent_name,
+        wake,
+        deadline,
+    } = input;
     let hold = if !provider_pipes {
         let dup = || {
             pair.slave
@@ -138,16 +148,16 @@ async fn start_pty_for_launch(
     let (native_ref, wake, at) = (coordinator.native.clone(), work.wake.clone(), deadline.at());
     let (prepared, handle, hold) = coordinator
         .on_pool(deadline, move || {
-            let (handle, hold) = bind_and_start_bridge(
-                &native_ref,
-                &prepared,
+            let (handle, hold) = bind_and_start_bridge(BridgeStartInput {
+                native: &native_ref,
+                prepared: &prepared,
                 provider_pipes,
-                &viewers,
+                viewers: &viewers,
                 pair,
-                &agent_name,
+                agent_name: &agent_name,
                 wake,
-                at,
-            )?;
+                deadline: at,
+            })?;
             Ok((prepared, handle, hold))
         })
         .await?;
@@ -227,7 +237,7 @@ impl LaunchCoordinator {
         work: &mut Work,
         job: &super::supervisor::Job,
         deadline: &Deadline,
-    ) -> bool {
+    ) -> super::monitor::StopOutcome {
         if !work
             .pty_bridge
             .as_ref()
@@ -236,35 +246,8 @@ impl LaunchCoordinator {
             || work.session_retired
             || work.stop_key.is_some()
         {
-            return false;
+            return super::monitor::StopOutcome::NotNeeded;
         }
-        let Ok(bound) = deadline.stage(Duration::from_secs(30)) else {
-            return false;
-        };
-        work.admission = work.cleanup_admission.clone();
-        match self.stop_native(work, &bound).await {
-            Ok(witness) => {
-                work.last_witness = Some(witness.clone());
-                match self.finish(work, witness, &bound).await {
-                    Ok(()) => {
-                        if !job.settled.swap(true, Ordering::AcqRel) {
-                            self.activity
-                                .send_modify(|count| *count = count.saturating_sub(1));
-                        }
-                        work.wake.event.notify_waiters();
-                        work.wake.event.notify_one();
-                        true
-                    }
-                    Err(failure) => {
-                        work.cleanup_failure = Some(failure.body);
-                        false
-                    }
-                }
-            }
-            Err(failure) => {
-                work.cleanup_failure = Some(failure.body);
-                false
-            }
-        }
+        self.stop_and_settle(work, job, deadline).await
     }
 }

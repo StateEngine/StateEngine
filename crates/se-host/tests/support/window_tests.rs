@@ -76,7 +76,7 @@ fn linux_discovery_priority_and_wayland_without_display() -> Result<()> {
 
 #[test]
 fn linux_discovery_preserves_fallback_candidates_and_handles_missing_env_terminal() -> Result<()> {
-    // 5. Automatic discovery preserves ordered fallback candidates (xdg-terminal-exec -> gsettings -> modern).
+    // 5. Automatic discovery preserves ordered fallback candidates (xdg-terminal-exec -> gsettings -> modern -> xterm on X11).
     let sel = select_linux_with_resolver(
         true,
         "",
@@ -85,8 +85,11 @@ fn linux_discovery_preserves_fallback_candidates_and_handles_missing_env_termina
         true,
         true,
         |cmd| {
-            matches!(cmd, "xdg-terminal-exec" | "gnome-terminal" | "kitty")
-                .then(|| PathBuf::from(format!("/usr/bin/{cmd}")))
+            matches!(
+                cmd,
+                "xdg-terminal-exec" | "gnome-terminal" | "kitty" | "xterm"
+            )
+            .then(|| PathBuf::from(format!("/usr/bin/{cmd}")))
         },
     )?;
     assert!(matches!(
@@ -107,6 +110,10 @@ fn linux_discovery_preserves_fallback_candidates_and_handles_missing_env_termina
             TerminalViewer::Cli {
                 executable: PathBuf::from("/usr/bin/kitty"),
                 kind: TerminalKind::Kitty,
+            },
+            TerminalViewer::Cli {
+                executable: PathBuf::from("/usr/bin/xterm"),
+                kind: TerminalKind::Xterm,
             },
         ]
     );
@@ -177,6 +184,17 @@ fn bounded_stdout_kills_stalled_helper_and_bounds_inherited_stdout() {
         std::time::Duration::from_millis(500),
     );
     assert_eq!(ok.as_deref(), Some("'gnome-terminal'\n"));
+
+    // Output exceeding the 4,096-byte cap must be rejected rather than truncated.
+    let oversized = run_bounded_stdout(
+        "/bin/sh",
+        &[
+            "-c",
+            "dd if=/dev/zero bs=5000 count=1 2>/dev/null | tr '\\0' 'a'",
+        ],
+        std::time::Duration::from_millis(500),
+    );
+    assert!(oversized.is_none());
 }
 
 #[test]

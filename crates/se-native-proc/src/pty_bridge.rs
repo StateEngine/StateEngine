@@ -12,7 +12,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    sync::atomic::{AtomicI32, Ordering},
     time::Instant,
 };
 
@@ -212,16 +212,27 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     poll_fd(fd, libc::POLLIN, timeout_ms)
 }
 
-pub fn poll_two(fd0: RawFd, fd1: RawFd, timeout_ms: i32) -> io::Result<(bool, bool)> {
+/// Poll two descriptors with independent read/write interest.
+/// Returns `(fd0_in, fd0_out, fd1_in, fd1_out)` where `*_in` includes HUP/ERR.
+pub fn poll_two_events(
+    fd0: RawFd,
+    fd0_want_in: bool,
+    fd0_want_out: bool,
+    fd1: RawFd,
+    fd1_want_in: bool,
+    fd1_want_out: bool,
+    timeout_ms: i32,
+) -> io::Result<(bool, bool, bool, bool)> {
+    let ev = |r, w| (if r { libc::POLLIN } else { 0 }) | (if w { libc::POLLOUT } else { 0 });
     let mut fds = [
         libc::pollfd {
             fd: fd0,
-            events: libc::POLLIN,
+            events: ev(fd0_want_in, fd0_want_out),
             revents: 0,
         },
         libc::pollfd {
             fd: fd1,
-            events: libc::POLLIN,
+            events: ev(fd1_want_in, fd1_want_out),
             revents: 0,
         },
     ];
@@ -229,13 +240,20 @@ pub fn poll_two(fd0: RawFd, fd1: RawFd, timeout_ms: i32) -> io::Result<(bool, bo
     let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
     if rc < 0 {
         let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            return Ok((false, false));
-        }
-        return Err(err);
+        return if err.kind() == io::ErrorKind::Interrupted {
+            Ok((false, false, false, false))
+        } else {
+            Err(err)
+        };
     }
-    let mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
-    Ok(((fds[0].revents & mask) != 0, (fds[1].revents & mask) != 0))
+    let in_mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
+    let out_mask = libc::POLLOUT | libc::POLLHUP | libc::POLLERR;
+    Ok((
+        (fds[0].revents & in_mask) != 0,
+        (fds[0].revents & out_mask) != 0,
+        (fds[1].revents & in_mask) != 0,
+        (fds[1].revents & out_mask) != 0,
+    ))
 }
 
 /// Read exact bytes from a nonblocking `UnixStream` before `deadline`.
@@ -279,121 +297,6 @@ pub fn read_exact_until(
         }
     }
     Ok(())
-}
-
-/// Write all bytes to a nonblocking FD, polling with 50ms slices so cancellation
-/// unblocks promptly without wedging on a stalled peer.
-pub fn write_all_cancellable(
-    fd: RawFd,
-    mut writer: impl Write,
-    data: &[u8],
-    cancel: &AtomicBool,
-) -> io::Result<()> {
-    let mut pos = 0;
-    while pos < data.len() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "bridge cancelled",
-            ));
-        }
-        match writer.write(&data[pos..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "bridge write zero",
-                ));
-            }
-            Ok(n) => pos += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let _ = poll_fd(fd, libc::POLLOUT, 50)?;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-/// Shared framed codec: write `[tag: u8][len: u32 BE][payload]` (blocking or nonblocking).
-pub fn write_frame_cancellable(
-    stream: &mut UnixStream,
-    tag: u8,
-    payload: &[u8],
-    cancel: &AtomicBool,
-) -> io::Result<()> {
-    let fd = stream.as_raw_fd();
-    let mut header = [0u8; 5];
-    header[0] = tag;
-    header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    write_all_cancellable(fd, &mut *stream, &header, cancel)?;
-    if !payload.is_empty() {
-        write_all_cancellable(fd, stream, payload, cancel)?;
-    }
-    Ok(())
-}
-
-/// Shared framed codec: read one frame from a blocking or nonblocking `UnixStream`.
-/// Returns `Ok(None)` ONLY on clean EOF at a frame boundary; I/O errors remain `Err`.
-pub fn read_frame_cancellable(
-    stream: &mut UnixStream,
-    buf: &mut Vec<u8>,
-    cancel: &AtomicBool,
-) -> io::Result<Option<u8>> {
-    let fd = stream.as_raw_fd();
-    let mut header = [0u8; 5];
-    if !read_exact_cancellable(fd, &mut *stream, &mut header, cancel, true)? {
-        return Ok(None);
-    }
-    let tag = header[0];
-    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > PTY_BRIDGE_MAX_CHUNK {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "oversized PTY bridge frame",
-        ));
-    }
-    buf.resize(len, 0);
-    if len > 0 {
-        read_exact_cancellable(fd, stream, buf, cancel, false)?;
-    }
-    Ok(Some(tag))
-}
-
-fn read_exact_cancellable(
-    fd: RawFd,
-    mut reader: impl Read,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-    allow_eof_at_zero: bool,
-) -> io::Result<bool> {
-    let mut pos = 0;
-    while pos < buf.len() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "bridge cancelled",
-            ));
-        }
-        match reader.read(&mut buf[pos..]) {
-            Ok(0) => {
-                if allow_eof_at_zero && pos == 0 {
-                    return Ok(false);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated PTY bridge frame",
-                ));
-            }
-            Ok(n) => pos += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let _ = poll_readable(fd, 50)?;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
 }
 
 static SIGNAL_PIPE_W: AtomicI32 = AtomicI32::new(-1);
@@ -574,7 +477,7 @@ impl Drop for NonblockGuard {
     }
 }
 
-fn push_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+pub fn push_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.push(tag);
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
@@ -735,7 +638,8 @@ fn run_tty_attach_loop_fds(
         if fds[3].revents & libc::POLLIN != 0 {
             let (resize, terminate) = signals.drain();
             if terminate {
-                let _ = stream.write(&[PTY_BRIDGE_TAG_EOF, 0, 0, 0, 0]);
+                push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
+                let _ = flush_nonblocking_sock(stream, &mut sock_out);
                 break;
             }
             if resize && let Ok((cols, rows)) = require_tty_winsize(stdin_fd) {
@@ -768,7 +672,8 @@ fn run_tty_attach_loop_fds(
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 )
             {
-                let _ = stream.write(&[PTY_BRIDGE_TAG_EOF, 0, 0, 0, 0]);
+                push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
+                let _ = flush_nonblocking_sock(stream, &mut sock_out);
                 break;
             }
         }

@@ -154,9 +154,11 @@ pub fn strict_refusals(home: &Home) -> Check {
         LaunchMode::Window,
         Some(WindowSpec::UnixPtyBridge),
     )?;
-    let witness = runtime
-        .stop(&prepared.process, StopMode::Graceful, until())
-        .map_err(error)?;
+    let StopObservation::Complete(witness) =
+        lifecycle::stop(&runtime, &prepared.process, GenerationId::new(1)?)?
+    else {
+        return Err("prepared window scope did not close".into());
+    };
     runtime
         .release(&prepared.process, &witness)
         .map_err(error)?;

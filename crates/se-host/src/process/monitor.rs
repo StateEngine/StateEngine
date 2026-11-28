@@ -19,6 +19,13 @@ enum Pass {
         nudge_at: Option<tokio::time::Instant>,
     },
 }
+/// Outcome of a monitor-initiated owned-scope stop check.
+pub(super) enum StopOutcome {
+    NotNeeded,
+    Settled,
+    RetrySoon,
+}
+
 /// Backoff for mail delivery that failed before any input was in flight.
 struct MailRetry {
     at: Option<tokio::time::Instant>,
@@ -127,15 +134,19 @@ impl LaunchCoordinator {
                 Pass::Done
             }
             Ok(_) => {
-                if self.maybe_stop_one_shot(&mut state, job, &deadline).await {
-                    return Pass::Done;
+                match self.maybe_stop_one_shot(&mut state, job, &deadline).await {
+                    StopOutcome::Settled => return Pass::Done,
+                    StopOutcome::RetrySoon => return Pass::RetrySoon(state.wake.clone()),
+                    StopOutcome::NotNeeded => {}
                 }
                 #[cfg(unix)]
-                if self
+                match self
                     .maybe_stop_pty_disconnected(&mut state, job, &deadline)
                     .await
                 {
-                    return Pass::Done;
+                    StopOutcome::Settled => return Pass::Done,
+                    StopOutcome::RetrySoon => return Pass::RetrySoon(state.wake.clone()),
+                    StopOutcome::NotNeeded => {}
                 }
                 let pace_at = self.mail_pace(&state, job);
                 self.deliver_due_mail(job, &mut state, mail_retry, pace_at, &deadline)
@@ -240,6 +251,44 @@ impl LaunchCoordinator {
             }
         }
     }
+    /// Single shared owned-scope stop + finish teardown helper used by both
+    /// one-shot completion and attended PTY viewer disconnect.
+    pub(super) async fn stop_and_settle(
+        &self,
+        work: &mut owned::Work,
+        job: &Job,
+        deadline: &Deadline,
+    ) -> StopOutcome {
+        let Ok(bound) = deadline.stage(Duration::from_secs(30)) else {
+            return StopOutcome::RetrySoon;
+        };
+        work.admission = work.cleanup_admission.clone();
+        match self.stop_native(work, &bound).await {
+            Ok(witness) => {
+                work.last_witness = Some(witness.clone());
+                match self.finish(work, witness, &bound).await {
+                    Ok(()) => {
+                        if !job.settled.swap(true, Ordering::AcqRel) {
+                            self.activity
+                                .send_modify(|count| *count = count.saturating_sub(1));
+                        }
+                        work.wake.event.notify_waiters();
+                        work.wake.event.notify_one();
+                        StopOutcome::Settled
+                    }
+                    Err(failure) => {
+                        work.cleanup_failure = Some(failure.body);
+                        StopOutcome::RetrySoon
+                    }
+                }
+            }
+            Err(failure) => {
+                work.cleanup_failure = Some(failure.body);
+                StopOutcome::RetrySoon
+            }
+        }
+    }
+
     async fn finish_observed(
         &self,
         job: &Job,
