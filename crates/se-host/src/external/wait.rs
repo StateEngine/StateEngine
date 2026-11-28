@@ -103,6 +103,78 @@ pub(crate) async fn wait_mail(
     }
 }
 
+/// `se msg wait --as <seat>` for a seat with no live lease. With no reported
+/// turn state it returns fresh unread mail, like any untracked seat. It parks
+/// on the host's commit signal and re-reads only after a commit, never polling.
+pub(crate) async fn wait_seat_mail(
+    router: &HostedRouter,
+    (project, agent): (ProjectId, AgentId),
+    after: Option<se_types::Cursor>,
+    timeout_ms: u64,
+    shutdown: &mut watch::Receiver<Option<Deadline>>,
+) -> Result<ExternalMailWaitOutput> {
+    router.check_open()?;
+    let bounded_ms = timeout_ms.clamp(1, MAX_WAIT_TIMEOUT_MS);
+    let deadline =
+        crate::runtime::serve::options(Duration::from_millis(bounded_ms.saturating_add(5_000)))?;
+    let until = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
+    let mut commits = router.execution.mail_waits.commits.subscribe();
+    let after = after.as_ref();
+    loop {
+        // Mark commits seen before reading, so none can fall between the two.
+        commits.borrow_and_update();
+        let inbox = read_seat_inbox(router, &project, &agent, after, &deadline).await?;
+        let fresh = after.map(se_types::Cursor::as_str) != Some(inbox.cursor.as_str());
+        let timed_out = tokio::time::Instant::now() >= until;
+        if timed_out || activity::untracked(!inbox.ids.is_empty(), fresh) == activity::Gate::Return
+        {
+            let status = if timed_out && !(fresh && !inbox.ids.is_empty()) {
+                "empty"
+            } else {
+                "messages"
+            };
+            return Ok(ExternalMailWaitOutput {
+                status: status.into(),
+                session_id: None,
+                ids: inbox.ids,
+                cursor: inbox.cursor,
+                complete: inbox.complete,
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                return Err(SeError::invalid("mail wait", "host is shutting down"));
+            }
+            changed = commits.changed() => {
+                if changed.is_err() {
+                    return Err(SeError::invalid("mail wait", "host is shutting down"));
+                }
+            }
+            () = tokio::time::sleep_until(until) => {}
+        }
+    }
+}
+
+async fn read_seat_inbox(
+    router: &HostedRouter,
+    project: &ProjectId,
+    agent: &AgentId,
+    after: Option<&se_types::Cursor>,
+    deadline: &Deadline,
+) -> Result<crate::runtime::admission::Inbox> {
+    router.check_open()?;
+    let context = router.context.clone();
+    let (project, agent, after) = (project.clone(), agent.clone(), after.cloned());
+    router
+        .execution
+        .blocking
+        .run_owned(deadline, move || {
+            context.mail_page_for_seat(&project, &agent, after.as_ref())
+        })
+        .await
+}
+
 struct Pins {
     session: SessionId,
     recipient: crate::runtime::MailRecipient,
@@ -157,7 +229,7 @@ fn output(
 ) -> ExternalMailWaitOutput {
     ExternalMailWaitOutput {
         status: status.into(),
-        session_id: page.session,
+        session_id: Some(page.session),
         ids: page.ids,
         cursor: cursor.cloned().unwrap_or(page.cursor),
         complete: page.complete,

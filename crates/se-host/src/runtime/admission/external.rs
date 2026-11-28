@@ -34,6 +34,13 @@ pub(crate) enum ExternalCall {
         after: Option<se_types::Cursor>,
         timeout_ms: u64,
     },
+    /// The Owner waiting as an external seat that has no live lease.
+    SeatMailWait {
+        project: ProjectId,
+        agent: AgentId,
+        after: Option<se_types::Cursor>,
+        timeout_ms: u64,
+    },
     SessionActivity {
         lease: crate::external::ActiveLease,
         state: crate::external::ActivityState,
@@ -506,24 +513,37 @@ impl AdmissionContext {
                 })
             }
             PresentedAuthority::OwnerProof { .. } => {
-                let lease = self.owner_external_lease(
+                let (project, agent) = self.owner_seat(
                     phase,
                     (peer, connection, override_authority, grant, presence),
                     "msg.wait",
                     project,
                     agent,
                 )?;
-                Ok(ExternalCall::MailWait {
-                    principal: WaitPrincipal::OwnerForExternal {
-                        project: lease.project_id,
-                        agent: lease.agent_id,
-                        session_id: lease.session_id,
-                        credential_id: lease.credential_id,
-                        lease_generation: lease.lease_generation,
+                let now_us = super::super::start::now_unix_micros()?;
+                // A connected seat keeps its reported turn gating; without a
+                // lease the Owner waits on the seat's inbox directly.
+                Ok(
+                    match self.external.active_lease(&project, &agent, now_us)? {
+                        Some(lease) => ExternalCall::MailWait {
+                            principal: WaitPrincipal::OwnerForExternal {
+                                project: lease.project_id,
+                                agent: lease.agent_id,
+                                session_id: lease.session_id,
+                                credential_id: lease.credential_id,
+                                lease_generation: lease.lease_generation,
+                            },
+                            after,
+                            timeout_ms,
+                        },
+                        None => ExternalCall::SeatMailWait {
+                            project,
+                            agent,
+                            after,
+                            timeout_ms,
+                        },
                     },
-                    after,
-                    timeout_ms,
-                })
+                )
             }
             _ => Err(SeError::invalid(
                 "mail wait authority",
@@ -632,13 +652,37 @@ impl AdmissionContext {
         project: Option<ProjectId>,
         agent: Option<String>,
     ) -> Result<crate::external::ActiveLease> {
+        let (project, agent) = self.owner_seat(
+            phase,
+            (peer, connection, override_authority, grant, presence),
+            op,
+            project,
+            agent,
+        )?;
+        let now_us = super::super::start::now_unix_micros()?;
+        self.external
+            .active_lease(&project, &agent, now_us)?
+            .ok_or_else(crate::external::inactive_seat)
+    }
+
+    /// The external seat an Owner names with `--as <agent>`: the same Owner
+    /// check as seat approval, and the agent must be external-eligible.
+    fn owner_seat(
+        &self,
+        phase: &mut se_store::ReadPhase,
+        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
+        op: &str,
+        project: Option<ProjectId>,
+        agent: Option<String>,
+    ) -> Result<(ProjectId, AgentId)> {
         let (admission, _) =
             self.caller(phase, peer, connection, override_authority, grant, presence)?;
-        if !matches!(admission.actor, Actor::Human(_)) {
+        if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
             return Err(SeError::new(se_types::Detail::OwnerRequired(
                 se_types::details::OwnerRequired { op: op.into() },
             )));
         }
+        crate::client::presence::OwnerPresence::require_owner_cli(presence, peer, op)?;
         let project = project.ok_or_else(|| {
             SeError::new(se_types::Detail::ProjectRequired(
                 se_types::details::ProjectRequired { choices: vec![] },
@@ -657,12 +701,9 @@ impl AdmissionContext {
             &self.owner,
             self.generation.get(),
             &selector,
-            false,
+            true,
         )?;
-        let now_us = super::super::start::now_unix_micros()?;
-        self.external
-            .active_lease(&project, &agent_id, now_us)?
-            .ok_or_else(crate::external::inactive_seat)
+        Ok((project, agent_id))
     }
 
     #[allow(clippy::too_many_arguments)]

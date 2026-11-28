@@ -190,6 +190,14 @@ fn dispatch_with_cold_recovery(
     if let se_store::Scope::Project(project) = &caller.admission.scope {
         selections.project = Some(project.clone());
     }
+    let seat_without_session = cx
+        .selections
+        .act_as
+        .as_deref()
+        .filter(|_| se_core::external_seat::admits_without_session(op.meta().name));
+    if let Some(seat) = seat_without_session {
+        snapshot = admit::narrow_to_seat(&reader, &mut caller, snapshot, &op, seat)?;
+    }
     let ctx = RouteContext {
         cx,
         files: &files,
@@ -198,6 +206,19 @@ fn dispatch_with_cold_recovery(
         selections: &selections,
         observation_deadline,
     };
+    if cx.selections.act_as.is_some() && seat_without_session.is_none() {
+        // A session-only seat operation needs the seat's live lease, which only
+        // a running host holds: forward it for the host to narrow, or refuse.
+        snapshot.close().map_err(|e| store_error(&e))?;
+        admit::seat_owner(&caller, &op)?;
+        se_core::external_seat::check_operation(op.meta().name)?;
+        return match endpoint(&files)? {
+            Read::Present { .. } => {
+                super::hosted::forward(cx, &files, &reader, &caller, op, &selections, diagnostic)
+            }
+            _ => Err(se_core::external_seat::no_live_session()),
+        };
+    }
     if matches!(op, AnyOp::ProjectStatus(_)) {
         return super::status_dispatch::dispatch(ctx, &op, snapshot, owner);
     }

@@ -49,6 +49,31 @@ impl AdmissionContext {
         read_mail_page(phase, admission, credential, after)
     }
 
+    /// The Owner acting as an external seat with no live lease reads that
+    /// seat's inbox under the seat's own visibility, with no session.
+    pub(crate) fn mail_page_for_seat(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        after: Option<&se_types::Cursor>,
+    ) -> Result<Inbox> {
+        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        if let Err(error) = self.check_generation(&phase) {
+            return super::super::executor::close_read(Err(error), phase.close());
+        }
+        let admission = Admission {
+            scope: Scope::Project(project.clone()),
+            actor: Actor::Agent(agent.clone()),
+            session: None,
+            generation: self.generation.get(),
+        };
+        let mut read = phase
+            .into_snapshot(se_core::admission::read_scope(&admission))
+            .map_err(|e| store_error(&e))?;
+        let result = read_inbox(&mut read, agent, after);
+        super::super::executor::close_read(result, read.close())
+    }
+
     pub(crate) fn mail_page_for_active_external(
         &self,
         project: &se_types::ProjectId,
@@ -130,57 +155,80 @@ fn read_mail_page(
     let mut read = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
-    let result = (|| {
-        if let Some(after) = after {
-            check_wait_cursor(&read, after)?;
-        }
-        let page = read
-            .mail_pending(
-                agent.clone(),
-                crate::read_budget(None, 32, 262_144, Duration::from_secs(1)),
-            )
-            .map_err(|e| store_error(&e))?;
-        let window = page.window().fields().ok_or_else(|| {
-            se_core::scope::unreadable("mail wait", "the query has no measured window")
-        })?;
-        if page.items().is_empty() && !page.window().complete() {
-            return Err(se_core::scope::unreadable(
-                "mail wait",
-                "an empty incomplete page is not an empty inbox",
-            ));
-        }
-        let info = read.info();
-        let cursor = read
-            .mail_cursor(&MailThrough {
-                store: info.id,
-                incarnation: info.incarnation,
-                sequence: window.to.get(),
-            })
-            .map_err(|e| store_error(&e))?;
-        let output = crate::http::mail::Page {
-            session,
-            recipient,
-            credential,
-            ids: page
-                .items()
-                .iter()
-                .map(|item| item.message.clone())
-                .collect(),
-            cursor,
-            complete: page.window().complete(),
-        };
-        let encoded = serde_json::to_vec(&output)
-            .map_err(|e| se_core::scope::unreadable("mail wait encoding", &e.to_string()))?;
-        if encoded.len() > 8192 {
-            return Err(SeError::too_large(
-                "complete mail IDs notification; use paginated msg list",
-                8192,
-                encoded.len(),
-            ));
-        }
-        Ok(output)
-    })();
+    let result = read_inbox(&mut read, agent, after).map(|inbox| crate::http::mail::Page {
+        session,
+        recipient,
+        credential,
+        ids: inbox.ids,
+        cursor: inbox.cursor,
+        complete: inbox.complete,
+    });
     super::super::executor::close_read(result, read.close())
+}
+
+/// One bounded page of a recipient's unread mail IDs and its checked cursor.
+pub(crate) struct Inbox {
+    pub(crate) ids: Vec<se_types::MessageId>,
+    pub(crate) cursor: se_types::Cursor,
+    pub(crate) complete: bool,
+}
+
+fn read_inbox(
+    read: &mut se_store::SqliteSnapshot,
+    agent: &se_types::AgentId,
+    after: Option<&se_types::Cursor>,
+) -> Result<Inbox> {
+    if let Some(after) = after {
+        check_wait_cursor(read, after)?;
+    }
+    let page = read
+        .mail_pending(
+            agent.clone(),
+            crate::read_budget(None, 32, 262_144, Duration::from_secs(1)),
+        )
+        .map_err(|e| store_error(&e))?;
+    let window = page.window().fields().ok_or_else(|| {
+        se_core::scope::unreadable("mail wait", "the query has no measured window")
+    })?;
+    if page.items().is_empty() && !page.window().complete() {
+        return Err(se_core::scope::unreadable(
+            "mail wait",
+            "an empty incomplete page is not an empty inbox",
+        ));
+    }
+    let info = read.info();
+    let cursor = read
+        .mail_cursor(&MailThrough {
+            store: info.id,
+            incarnation: info.incarnation,
+            sequence: window.to.get(),
+        })
+        .map_err(|e| store_error(&e))?;
+    let ids: Vec<_> = page
+        .items()
+        .iter()
+        .map(|item| item.message.clone())
+        .collect();
+    let complete = page.window().complete();
+    // The same bound as the encoded wait reply's IDs, cursor and completeness.
+    let encoded = serde_json::to_vec(&serde_json::json!({
+        "ids": ids,
+        "cursor": cursor,
+        "complete": complete,
+    }))
+    .map_err(|e| se_core::scope::unreadable("mail wait encoding", &e.to_string()))?;
+    if encoded.len() > 8192 {
+        return Err(SeError::too_large(
+            "complete mail IDs notification; use paginated msg list",
+            8192,
+            encoded.len(),
+        ));
+    }
+    Ok(Inbox {
+        ids,
+        cursor,
+        complete,
+    })
 }
 
 impl AdmissionContext {
