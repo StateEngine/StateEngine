@@ -239,14 +239,20 @@ pub fn poll_two(fd0: RawFd, fd1: RawFd, timeout_ms: i32) -> io::Result<(bool, bo
 }
 
 /// Read exact bytes from a nonblocking `UnixStream` before `deadline`.
+/// Enforces `deadline` strictly before reading and before returning success so
+/// already-queued bytes are never accepted after the deadline has elapsed.
 pub fn read_exact_until(
     stream: &mut UnixStream,
     buf: &mut [u8],
     deadline: Instant,
 ) -> io::Result<()> {
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "handshake deadline elapsed");
     let fd = stream.as_raw_fd();
     let mut pos = 0;
     while pos < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
         match stream.read(&mut buf[pos..]) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -254,15 +260,17 @@ pub fn read_exact_until(
                     "peer closed during handshake",
                 ));
             }
-            Ok(n) => pos += n,
+            Ok(n) => {
+                pos += n;
+                if Instant::now() > deadline {
+                    return Err(timed_out());
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "handshake deadline elapsed",
-                    ));
+                    return Err(timed_out());
                 }
                 let ms = rem.as_millis().clamp(1, 50) as i32;
                 let _ = poll_readable(fd, ms)?;
@@ -533,85 +541,254 @@ impl Drop for SignalPipe {
     }
 }
 
-/// Pump framed stdin/stdout/resize over `stream` until EOF or SIGTERM/SIGHUP/SIGINT.
-pub fn run_tty_attach_loop(stream: &mut UnixStream, signals: &SignalPipe) -> io::Result<()> {
-    let sock_fd = stream.as_raw_fd();
-    let cancel = AtomicBool::new(false);
-    let mut in_buf = vec![0u8; PTY_BRIDGE_MAX_CHUNK];
-    let mut frame_buf = Vec::with_capacity(4096);
-    let mut stdout = io::stdout();
+struct NonblockGuard {
+    fd: RawFd,
+    saved_flags: i32,
+}
 
-    loop {
-        let mut fds = [
-            libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
+impl NonblockGuard {
+    fn enable(fd: RawFd) -> io::Result<Self> {
+        // SAFETY: live FD, read current status flags.
+        let saved_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if saved_flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (saved_flags & libc::O_NONBLOCK) == 0 {
+            // SAFETY: live FD, add O_NONBLOCK.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, saved_flags | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self { fd, saved_flags })
+    }
+}
+
+impl Drop for NonblockGuard {
+    fn drop(&mut self) {
+        if (self.saved_flags & libc::O_NONBLOCK) == 0 {
+            // SAFETY: restore original blocking flags on exit.
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_SETFL, self.saved_flags);
+            }
+        }
+    }
+}
+
+fn push_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+/// Decode all complete frames from `sock_in`, appending DATA payloads to
+/// `tty_out`. Returns `Ok(true)` if an EOF frame was received.
+fn decode_frames(sock_in: &mut Vec<u8>, tty_out: &mut Vec<u8>) -> io::Result<bool> {
+    let mut consumed = 0;
+    let mut saw_eof = false;
+    while sock_in.len().saturating_sub(consumed) >= 5 {
+        let tag = sock_in[consumed];
+        let len = u32::from_be_bytes([
+            sock_in[consumed + 1],
+            sock_in[consumed + 2],
+            sock_in[consumed + 3],
+            sock_in[consumed + 4],
+        ]) as usize;
+        if len > PTY_BRIDGE_MAX_CHUNK {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized PTY bridge frame",
+            ));
+        }
+        let total = 5 + len;
+        if sock_in.len().saturating_sub(consumed) < total {
+            break;
+        }
+        match tag {
+            PTY_BRIDGE_TAG_DATA => {
+                tty_out.extend_from_slice(&sock_in[consumed + 5..consumed + total]);
+            }
+            PTY_BRIDGE_TAG_EOF => {
+                saw_eof = true;
+                consumed += total;
+                break;
+            }
+            _ => {}
+        }
+        consumed += total;
+    }
+    if consumed > 0 {
+        sock_in.drain(..consumed);
+    }
+    Ok(saw_eof)
+}
+
+/// Pump framed stdin/stdout/resize over `stream` until EOF or SIGTERM/SIGHUP/SIGINT.
+/// Uses fully nonblocking poll-integrated I/O so termination signals always
+/// interrupt promptly even under stdout or socket backpressure.
+pub fn run_tty_attach_loop(stream: &mut UnixStream, signals: &SignalPipe) -> io::Result<()> {
+    run_tty_attach_loop_fds(libc::STDIN_FILENO, libc::STDOUT_FILENO, stream, signals)
+}
+
+fn flush_nonblocking_fd(fd: RawFd, buf: &mut Vec<u8>) -> bool {
+    // SAFETY: nonblocking write from initialized `buf` slice.
+    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+    if n > 0 {
+        buf.drain(..n as usize);
+        true
+    } else if n < 0 {
+        matches!(
+            io::Error::last_os_error().kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        )
+    } else {
+        false
+    }
+}
+
+fn flush_nonblocking_sock(stream: &mut UnixStream, buf: &mut Vec<u8>) -> bool {
+    match stream.write(buf) {
+        Ok(0) => false,
+        Ok(n) => {
+            buf.drain(..n);
+            true
+        }
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
+}
+
+fn build_attach_pollfds(
+    stdin_fd: RawFd,
+    sock_fd: RawFd,
+    stdout_fd: RawFd,
+    sig_fd: RawFd,
+    remote_eof: bool,
+    sock_out_len: usize,
+    tty_out_len: usize,
+) -> [libc::pollfd; 4] {
+    const HIGH_WATER: usize = 64 * 1024;
+    let p = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let mut sock_ev = if !remote_eof && tty_out_len < HIGH_WATER {
+        libc::POLLIN
+    } else {
+        0
+    };
+    if sock_out_len > 0 {
+        sock_ev |= libc::POLLOUT;
+    }
+    [
+        p(
+            stdin_fd,
+            if sock_out_len < HIGH_WATER {
+                libc::POLLIN
+            } else {
+                0
             },
-            libc::pollfd {
-                fd: sock_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: signals.read_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: three live FDs; -1 blocks until any I/O event or signal pipe wakeup.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
+        ),
+        p(sock_fd, sock_ev),
+        p(stdout_fd, if tty_out_len > 0 { libc::POLLOUT } else { 0 }),
+        p(sig_fd, libc::POLLIN),
+    ]
+}
+
+fn run_tty_attach_loop_fds(
+    stdin_fd: RawFd,
+    stdout_fd: RawFd,
+    stream: &mut UnixStream,
+    signals: &SignalPipe,
+) -> io::Result<()> {
+    let _in_nb = NonblockGuard::enable(stdin_fd)?;
+    let _out_nb = NonblockGuard::enable(stdout_fd)?;
+    stream.set_nonblocking(true)?;
+
+    let sock_fd = stream.as_raw_fd();
+    let mut in_buf = vec![0u8; PTY_BRIDGE_MAX_CHUNK];
+    let mut sock_in = Vec::with_capacity(4096);
+    let mut sock_out = Vec::with_capacity(4096);
+    let mut tty_out = Vec::with_capacity(4096);
+    let mut remote_eof = false;
+
+    while !(remote_eof && tty_out.is_empty()) {
+        let mut fds = build_attach_pollfds(
+            stdin_fd,
+            sock_fd,
+            stdout_fd,
+            signals.read_fd(),
+            remote_eof,
+            sock_out.len(),
+            tty_out.len(),
+        );
+        // SAFETY: four live FDs; -1 blocks until any I/O readiness or signal pipe wakeup.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 4, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if fds[2].revents & libc::POLLIN != 0 {
+        if fds[3].revents & libc::POLLIN != 0 {
             let (resize, terminate) = signals.drain();
             if terminate {
-                let _ = write_frame_cancellable(stream, PTY_BRIDGE_TAG_EOF, &[], &cancel);
+                let _ = stream.write(&[PTY_BRIDGE_TAG_EOF, 0, 0, 0, 0]);
                 break;
             }
-            if resize && let Ok((cols, rows)) = require_tty_winsize(libc::STDIN_FILENO) {
+            if resize && let Ok((cols, rows)) = require_tty_winsize(stdin_fd) {
                 let mut payload = [0u8; 4];
                 payload[0..2].copy_from_slice(&cols.to_be_bytes());
                 payload[2..4].copy_from_slice(&rows.to_be_bytes());
-                if write_frame_cancellable(stream, PTY_BRIDGE_TAG_RESIZE, &payload, &cancel)
-                    .is_err()
-                {
-                    break;
-                }
+                push_frame(&mut sock_out, PTY_BRIDGE_TAG_RESIZE, &payload);
             }
         }
+        if !tty_out.is_empty()
+            && fds[2].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0
+            && !flush_nonblocking_fd(stdout_fd, &mut tty_out)
+        {
+            break;
+        }
+        if !sock_out.is_empty()
+            && fds[1].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0
+            && !flush_nonblocking_sock(stream, &mut sock_out)
+        {
+            break;
+        }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            // SAFETY: read raw bytes from stdin into initialized buffer.
-            let n =
-                unsafe { libc::read(libc::STDIN_FILENO, in_buf.as_mut_ptr().cast(), in_buf.len()) };
-            if n <= 0 {
-                if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                let _ = write_frame_cancellable(stream, PTY_BRIDGE_TAG_EOF, &[], &cancel);
-                break;
-            }
-            if write_frame_cancellable(stream, PTY_BRIDGE_TAG_DATA, &in_buf[..n as usize], &cancel)
-                .is_err()
+            // SAFETY: nonblocking read from stdin into initialized buffer.
+            let n = unsafe { libc::read(stdin_fd, in_buf.as_mut_ptr().cast(), in_buf.len()) };
+            if n > 0 {
+                push_frame(&mut sock_out, PTY_BRIDGE_TAG_DATA, &in_buf[..n as usize]);
+            } else if n == 0
+                || !matches!(
+                    io::Error::last_os_error().kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                )
             {
+                let _ = stream.write(&[PTY_BRIDGE_TAG_EOF, 0, 0, 0, 0]);
                 break;
             }
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match read_frame_cancellable(stream, &mut frame_buf, &cancel) {
-                Ok(Some(PTY_BRIDGE_TAG_DATA)) => {
-                    if !frame_buf.is_empty()
-                        && (stdout.write_all(&frame_buf).is_err() || stdout.flush().is_err())
-                    {
-                        break;
+            match stream.read(&mut in_buf) {
+                Ok(0) => remote_eof = true,
+                Ok(n) => {
+                    sock_in.extend_from_slice(&in_buf[..n]);
+                    match decode_frames(&mut sock_in, &mut tty_out) {
+                        Ok(true) => remote_eof = true,
+                        Ok(false) => {}
+                        Err(_) => break,
                     }
                 }
-                Ok(Some(PTY_BRIDGE_TAG_EOF)) | Ok(None) | Err(_) => break,
-                Ok(Some(_)) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
             }
         }
     }
@@ -619,48 +796,5 @@ pub fn run_tty_attach_loop(stream: &mut UnixStream, signals: &SignalPipe) -> io:
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn raw_terminal_and_sigterm_pipe_restore_original_termios() -> io::Result<()> {
-        let pair = open_pty_pair()?;
-        let slave_fd = pair.slave.as_raw_fd();
-        set_winsize(pair.master.as_raw_fd(), 100, 30)?;
-        assert_eq!(require_tty_winsize(slave_fd)?, (100, 30));
-
-        // SAFETY: termios is POD; tcgetattr initializes it on the live PTY slave fd.
-        let mut before: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: slave_fd is an open PTY slave owned by `pair`.
-        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
-
-        {
-            let _raw = RawTerminal::enter(slave_fd)?;
-            let signals = SignalPipe::install()?;
-            // SAFETY: deliver SIGTERM to our own process; handler writes 'T' to self-pipe.
-            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-            assert!(poll_readable(signals.read_fd(), 1000)?);
-            let (resize, terminate) = signals.drain();
-            assert!(!resize);
-            assert!(terminate);
-        }
-
-        // SAFETY: termios is POD; tcgetattr initializes it on the live PTY slave fd.
-        let mut after: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: slave_fd is an open PTY slave owned by `pair`.
-        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut after) }, 0);
-        assert_eq!(before.c_lflag, after.c_lflag);
-        assert_eq!(before.c_iflag, after.c_iflag);
-        assert_eq!(before.c_oflag, after.c_oflag);
-        assert_eq!(before.c_cflag, after.c_cflag);
-        Ok(())
-    }
-
-    #[test]
-    fn non_tty_fd_is_refused_for_raw_mode_and_winsize() -> io::Result<()> {
-        let (a, _b) = UnixStream::pair()?;
-        assert!(RawTerminal::enter(a.as_raw_fd()).is_err());
-        assert!(require_tty_winsize(a.as_raw_fd()).is_err());
-        Ok(())
-    }
-}
+#[path = "../tests/support/pty_bridge_tests.rs"]
+mod tests;

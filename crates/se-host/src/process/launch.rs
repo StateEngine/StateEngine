@@ -39,7 +39,10 @@ struct PreparedScope {
     argv_sha256: [u8; 32],
     provider_pipes: bool,
     #[cfg(unix)]
-    pty: Option<(super::window::TerminalViewer, super::pty_bridge::PtyPair)>,
+    pty: Option<(
+        Vec<super::window::TerminalViewer>,
+        super::pty_bridge::PtyPair,
+    )>,
 }
 struct LaunchMaterial {
     request: HarnessRequest,

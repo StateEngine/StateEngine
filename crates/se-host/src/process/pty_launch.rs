@@ -1,13 +1,18 @@
 //! Cohesive PTY-bridge launch startup orchestration extracted from `launch.rs`.
 //! Handles allocating the private PTY pair, binding the slave onto the prepared
-//! scope, starting the desktop terminal viewer bridge, and executing the final
-//! native `begin_launch` step.
+//! scope, starting the desktop terminal viewer bridge, executing the final
+//! native `begin_launch` step, and routing viewer disconnect to owned-scope
+//! teardown.
 use super::{LaunchCoordinator, error, owned::Work, window::SelectedWindow};
 use crate::{ProviderTransport, client::lease::Deadline};
 use se_proc::{LaunchStart, LaunchTicket, PreparedLaunch, ProcessRuntime as _};
 use se_types::Result;
 #[cfg(unix)]
-use std::fs::File;
+use std::{
+    fs::File,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 pub(super) fn set_window_term_env(
     environment: &mut se_proc::Environment,
@@ -32,7 +37,10 @@ pub(super) fn empty_stdio() -> se_proc::StandardIo {
 pub(super) struct ResolvedWindow {
     pub spec: Option<se_proc::WindowSpec>,
     #[cfg(unix)]
-    pub pty: Option<(super::window::TerminalViewer, super::pty_bridge::PtyPair)>,
+    pub pty: Option<(
+        Vec<super::window::TerminalViewer>,
+        super::pty_bridge::PtyPair,
+    )>,
 }
 
 pub(super) fn resolve_window(selected: Option<SelectedWindow>) -> Result<ResolvedWindow> {
@@ -51,12 +59,12 @@ pub(super) fn resolve_window(selected: Option<SelectedWindow>) -> Result<Resolve
     }
     #[cfg(unix)]
     {
-        let Some(viewer) = sel.viewer else {
+        if sel.viewers.is_empty() {
             return Ok(ResolvedWindow {
                 spec: Some(sel.spec),
                 pty: None,
             });
-        };
+        }
         let pair = super::pty_bridge::open_pty_pair()?;
         let spec = match sel.spec {
             se_proc::WindowSpec::UnixPtyBridgeWithBackend { .. } => {
@@ -68,19 +76,21 @@ pub(super) fn resolve_window(selected: Option<SelectedWindow>) -> Result<Resolve
         };
         Ok(ResolvedWindow {
             spec: Some(spec),
-            pty: Some((viewer, pair)),
+            pty: Some((sel.viewers, pair)),
         })
     }
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn bind_and_start_bridge(
     native: &se_proc::NativeProcessRuntime,
     prepared: &PreparedLaunch,
     provider_pipes: bool,
-    viewer: &super::window::TerminalViewer,
+    viewers: &[super::window::TerminalViewer],
     pair: super::pty_bridge::PtyPair,
     agent_name: &str,
+    wake: Arc<super::events::Wake>,
     deadline: std::time::Instant,
 ) -> Result<(super::pty_bridge::PtyBridgeHandle, Option<File>)> {
     let hold = if !provider_pipes {
@@ -104,7 +114,8 @@ fn bind_and_start_bridge(
     let title = format!("StateEngine: {agent_name}");
     let se_exe = std::env::current_exe()
         .map_err(|e| se_core::scope::unreadable("current executable", &e.to_string()))?;
-    let handle = super::pty_bridge::start_bridge(pair.master, viewer, &title, &se_exe, deadline)?;
+    let handle =
+        super::pty_bridge::start_bridge(pair.master, viewers, &title, &se_exe, wake, deadline)?;
     Ok((handle, hold))
 }
 
@@ -113,24 +124,28 @@ async fn start_pty_for_launch(
     coordinator: &LaunchCoordinator,
     work: &mut Work,
     prepared: PreparedLaunch,
-    pty: Option<(super::window::TerminalViewer, super::pty_bridge::PtyPair)>,
+    pty: Option<(
+        Vec<super::window::TerminalViewer>,
+        super::pty_bridge::PtyPair,
+    )>,
     provider_pipes: bool,
     agent_name: String,
     deadline: &Deadline,
 ) -> Result<(PreparedLaunch, Option<File>)> {
-    let Some((viewer, pair)) = pty else {
+    let Some((viewers, pair)) = pty else {
         return Ok((prepared, None));
     };
-    let (native_ref, at) = (coordinator.native.clone(), deadline.at());
+    let (native_ref, wake, at) = (coordinator.native.clone(), work.wake.clone(), deadline.at());
     let (prepared, handle, hold) = coordinator
         .on_pool(deadline, move || {
             let (handle, hold) = bind_and_start_bridge(
                 &native_ref,
                 &prepared,
                 provider_pipes,
-                &viewer,
+                &viewers,
                 pair,
                 &agent_name,
+                wake,
                 at,
             )?;
             Ok((prepared, handle, hold))
@@ -143,7 +158,10 @@ async fn start_pty_for_launch(
 pub(super) struct BeginInput {
     pub prepared: PreparedLaunch,
     #[cfg(unix)]
-    pub pty: Option<(super::window::TerminalViewer, super::pty_bridge::PtyPair)>,
+    pub pty: Option<(
+        Vec<super::window::TerminalViewer>,
+        super::pty_bridge::PtyPair,
+    )>,
     pub io: crate::ProviderIo,
     pub provider_pipes: bool,
     pub argv_sha256: [u8; 32],
@@ -197,4 +215,56 @@ pub(super) async fn start_and_begin(
     #[cfg(unix)]
     drop(pty_slave_hold);
     result
+}
+
+#[cfg(unix)]
+impl LaunchCoordinator {
+    /// When the attended desktop terminal viewer disconnects, route teardown
+    /// through the single owned-scope stop + finish lifecycle instead of
+    /// leaving the provider scope running headless/orphaned.
+    pub(super) async fn maybe_stop_pty_disconnected(
+        &self,
+        work: &mut Work,
+        job: &super::supervisor::Job,
+        deadline: &Deadline,
+    ) -> bool {
+        if !work
+            .pty_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.viewer_disconnected())
+            || !work.active
+            || work.session_retired
+            || work.stop_key.is_some()
+        {
+            return false;
+        }
+        let Ok(bound) = deadline.stage(Duration::from_secs(30)) else {
+            return false;
+        };
+        work.admission = work.cleanup_admission.clone();
+        match self.stop_native(work, &bound).await {
+            Ok(witness) => {
+                work.last_witness = Some(witness.clone());
+                match self.finish(work, witness, &bound).await {
+                    Ok(()) => {
+                        if !job.settled.swap(true, Ordering::AcqRel) {
+                            self.activity
+                                .send_modify(|count| *count = count.saturating_sub(1));
+                        }
+                        work.wake.event.notify_waiters();
+                        work.wake.event.notify_one();
+                        true
+                    }
+                    Err(failure) => {
+                        work.cleanup_failure = Some(failure.body);
+                        false
+                    }
+                }
+            }
+            Err(failure) => {
+                work.cleanup_failure = Some(failure.body);
+                false
+            }
+        }
+    }
 }

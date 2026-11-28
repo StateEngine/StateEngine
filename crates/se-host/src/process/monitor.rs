@@ -130,6 +130,13 @@ impl LaunchCoordinator {
                 if self.maybe_stop_one_shot(&mut state, job, &deadline).await {
                     return Pass::Done;
                 }
+                #[cfg(unix)]
+                if self
+                    .maybe_stop_pty_disconnected(&mut state, job, &deadline)
+                    .await
+                {
+                    return Pass::Done;
+                }
                 let pace_at = self.mail_pace(&state, job);
                 self.deliver_due_mail(job, &mut state, mail_retry, pace_at, &deadline)
                     .await;

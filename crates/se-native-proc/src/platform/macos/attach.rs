@@ -292,6 +292,7 @@ fn execute(control: &mut File, events: &mut File) -> ProcResult<()> {
     // SAFETY: when stdin is a private PTY slave and this child is a session leader
     // (POSIX_SPAWN_SETSID), acquire it as the controlling terminal before execve.
     if unsafe { libc::isatty(0) == 1 } {
+        // SAFETY: fd 0 is a verified TTY and this helper is a session leader.
         unsafe {
             let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
         }

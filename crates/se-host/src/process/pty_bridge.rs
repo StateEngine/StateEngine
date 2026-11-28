@@ -35,7 +35,14 @@ pub const PTY_BRIDGE_SOCK_FILE: &str = "s";
 
 pub(crate) struct PtyBridgeHandle {
     cancel: Arc<AtomicBool>,
+    viewer_disconnected: Arc<AtomicBool>,
     task: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PtyBridgeHandle {
+    pub(crate) fn viewer_disconnected(&self) -> bool {
+        self.viewer_disconnected.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for PtyBridgeHandle {
@@ -44,6 +51,30 @@ impl Drop for PtyBridgeHandle {
         if let Some(handle) = self.task.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// RAII owner for the viewer launcher child process; guarantees reaping or
+/// detached reaping across every early return or error path.
+struct LauncherGuard(Option<Child>);
+
+impl LauncherGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn poll_reap(&mut self) {
+        poll_reap_launcher(&mut self.0);
+    }
+
+    fn take(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for LauncherGuard {
+    fn drop(&mut self) {
+        reap_or_detach_launcher(self.0.take());
     }
 }
 
@@ -143,20 +174,53 @@ fn prepare_bridge_listener() -> Result<PreparedBridge> {
 
 pub(crate) fn start_bridge(
     master: File,
-    viewer: &TerminalViewer,
+    viewers: &[TerminalViewer],
     title: &str,
     se_exe: &Path,
+    wake: Arc<super::events::Wake>,
     deadline: Instant,
 ) -> Result<PtyBridgeHandle> {
-    let prepared = prepare_bridge_listener()?;
-    let mut launcher = Some(spawn_viewer(viewer, se_exe, prepared.dir.path(), title)?);
-    let accepted = accept_verified(&prepared, &mut launcher, deadline, viewer.display_name());
-    let (stream, cols, rows) = match accepted {
-        Ok(ok) => ok,
-        Err(err) => {
-            reap_or_detach_launcher(launcher);
-            return Err(err);
+    const FALLBACK_SLICE: std::time::Duration = std::time::Duration::from_secs(3);
+    let mut tried = Vec::new();
+    let mut accepted = None;
+    for (idx, viewer) in viewers.iter().enumerate() {
+        let is_last = idx + 1 == viewers.len();
+        let attempt_deadline = if is_last {
+            deadline
+        } else {
+            deadline.min(Instant::now() + FALLBACK_SLICE)
+        };
+        let prepared = prepare_bridge_listener()?;
+        let mut launcher = match spawn_viewer(viewer, se_exe, prepared.dir.path(), title) {
+            Ok(child) => LauncherGuard::new(child),
+            Err(err) => {
+                tried.push(err.to_string());
+                continue;
+            }
+        };
+        match accept_verified(
+            &prepared,
+            &mut launcher,
+            attempt_deadline,
+            viewer.display_name(),
+        ) {
+            Ok((stream, cols, rows)) => {
+                accepted = Some((prepared, launcher, stream, cols, rows));
+                break;
+            }
+            Err(err) => {
+                tried.push(err.to_string());
+                drop(launcher);
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
         }
+    }
+    let Some((prepared, mut launcher, stream, cols, rows)) = accepted else {
+        return Err(SeError::new(se_types::Detail::WindowUnavailable(
+            se_types::details::WindowUnavailable { tried },
+        )));
     };
     let _ = fs::remove_file(prepared.dir.path().join(PTY_BRIDGE_TOKEN_FILE));
     let _ = fs::remove_file(prepared.dir.path().join(PTY_BRIDGE_SOCK_FILE));
@@ -169,17 +233,28 @@ pub(crate) fn start_bridge(
         .map_err(|e| se_core::scope::unreadable("PTY bridge stream flags", &e.to_string()))?;
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let viewer_disconnected = Arc::new(AtomicBool::new(false));
     let pump_cancel = Arc::clone(&cancel);
+    let pump_disconnected = Arc::clone(&viewer_disconnected);
     let dir = prepared.dir;
+    let moved_launcher = LauncherGuard(launcher.take());
     let task = std::thread::Builder::new()
         .name("se-pty-bridge".into())
         .spawn(move || {
-            pump_loop(master, stream, launcher, &pump_cancel);
+            pump_loop(
+                master,
+                stream,
+                moved_launcher,
+                &pump_cancel,
+                &pump_disconnected,
+                Some(&wake),
+            );
             drop(dir);
         })
         .map_err(|e| se_core::scope::unreadable("PTY bridge pump thread", &e.to_string()))?;
     Ok(PtyBridgeHandle {
         cancel,
+        viewer_disconnected,
         task: Some(task),
     })
 }
@@ -256,13 +331,13 @@ fn reap_or_detach_launcher(mut launcher: Option<Child>) {
 
 fn accept_verified(
     prepared: &PreparedBridge,
-    launcher: &mut Option<Child>,
+    launcher: &mut LauncherGuard,
     deadline: Instant,
     viewer_name: &str,
 ) -> Result<(UnixStream, u16, u16)> {
     let listen_fd = prepared.listener.as_raw_fd();
     loop {
-        poll_reap_launcher(launcher);
+        launcher.poll_reap();
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(SeError::new(se_types::Detail::WindowUnavailable(
@@ -300,6 +375,15 @@ fn accept_verified(
         if cols == 0 || rows == 0 {
             continue;
         }
+        if Instant::now() >= deadline {
+            return Err(SeError::new(se_types::Detail::WindowUnavailable(
+                se_types::details::WindowUnavailable {
+                    tried: vec![format!(
+                        "{viewer_name} completed handshake after the launch deadline"
+                    )],
+                },
+            )));
+        }
         return Ok((stream, cols, rows));
     }
 }
@@ -318,16 +402,19 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn pump_loop(
     mut master: File,
     mut stream: UnixStream,
-    mut launcher: Option<Child>,
+    mut launcher: LauncherGuard,
     cancel: &AtomicBool,
+    viewer_disconnected: &AtomicBool,
+    wake: Option<&Arc<super::events::Wake>>,
 ) {
     let master_fd = master.as_raw_fd();
     let stream_fd = stream.as_raw_fd();
     let mut pty_buf = vec![0u8; PTY_BRIDGE_MAX_CHUNK];
     let mut frame_buf = Vec::with_capacity(4096);
+    let mut disconnected = false;
 
     while !cancel.load(Ordering::Acquire) {
-        poll_reap_launcher(&mut launcher);
+        launcher.poll_reap();
         let Ok((pty_ready, sock_ready)) = se_proc::pty_bridge::poll_two(master_fd, stream_fd, 50)
         else {
             break;
@@ -352,6 +439,7 @@ fn pump_loop(
                     )
                     .is_err()
                     {
+                        disconnected = true;
                         break;
                     }
                 }
@@ -391,14 +479,23 @@ fn pump_loop(
                     let rows = u16::from_be_bytes([frame_buf[2], frame_buf[3]]).max(1);
                     let _ = se_proc::pty_bridge::set_winsize(master_fd, cols, rows);
                 }
-                Ok(Some(PTY_BRIDGE_TAG_EOF)) | Ok(None) | Err(_) => break,
+                Ok(Some(PTY_BRIDGE_TAG_EOF)) | Ok(None) | Err(_) => {
+                    disconnected = true;
+                    break;
+                }
                 Ok(Some(_)) => {}
             }
         }
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
     drop(master);
-    reap_or_detach_launcher(launcher);
+    drop(launcher);
+    if disconnected && !cancel.load(Ordering::Acquire) {
+        viewer_disconnected.store(true, Ordering::Release);
+        if let Some(wake) = wake {
+            wake.event.notify_one();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -446,7 +543,7 @@ mod tests {
     #[test]
     fn poll_reap_launcher_reaps_exited_handoff_child_without_zombie()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let child = Command::new("/bin/true").spawn()?;
+        let child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
         let mut slot = Some(child);
         let deadline = Instant::now() + Duration::from_secs(2);
         while slot.is_some() && Instant::now() < deadline {
@@ -536,7 +633,7 @@ mod tests {
         let good_token = prepared.token;
         let client = std::thread::spawn(move || run_test_bridge_client(client_sock, good_token));
 
-        let mut no_launcher = None;
+        let mut no_launcher = LauncherGuard(None);
         let (stream, cols, rows) = accept_verified(
             &prepared,
             &mut no_launcher,
@@ -557,9 +654,20 @@ mod tests {
         se_proc::pty_bridge::set_nonblocking(pair.master.as_raw_fd())?;
         stream.set_nonblocking(true)?;
         let cancel = Arc::new(AtomicBool::new(false));
+        let disconnected = Arc::new(AtomicBool::new(false));
         let pump_cancel = Arc::clone(&cancel);
+        let pump_disconnected = Arc::clone(&disconnected);
         let master = pair.master;
-        let pump = std::thread::spawn(move || pump_loop(master, stream, None, &pump_cancel));
+        let pump = std::thread::spawn(move || {
+            pump_loop(
+                master,
+                stream,
+                LauncherGuard(None),
+                &pump_cancel,
+                &pump_disconnected,
+                None,
+            );
+        });
 
         let mut slave = pair.slave;
         let mut line = [0u8; 64];
@@ -578,6 +686,10 @@ mod tests {
         let got = client.join().map_err(|_| "client thread panicked")??;
         assert!(got.windows(10).any(|w| w == b"from-slave"));
         pump.join().map_err(|_| "pump thread panicked")?;
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "viewer EOF must signal lifecycle disconnect"
+        );
         Ok(())
     }
 }

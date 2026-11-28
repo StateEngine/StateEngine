@@ -22,7 +22,7 @@ use std::{
 pub(super) struct SelectedWindow {
     pub spec: WindowSpec,
     #[cfg(unix)]
-    pub viewer: Option<TerminalViewer>,
+    pub viewers: Vec<TerminalViewer>,
 }
 
 #[cfg(unix)]
@@ -351,7 +351,10 @@ fn try_linux_candidate(
                 adapter: TerminalAdapter::Xterm,
             }
         };
-        return Ok(Some(SelectedWindow { spec, viewer: None }));
+        return Ok(Some(SelectedWindow {
+            spec,
+            viewers: Vec::new(),
+        }));
     }
     let spec = if is_codex {
         WindowSpec::UnixPtyBridgeWithBackend {
@@ -362,7 +365,7 @@ fn try_linux_candidate(
     };
     Ok(Some(SelectedWindow {
         spec,
-        viewer: Some(TerminalViewer::Cli { executable, kind }),
+        viewers: vec![TerminalViewer::Cli { executable, kind }],
     }))
 }
 
@@ -397,35 +400,72 @@ fn select_linux_with_resolver(
         };
     }
 
-    // Check $TERMINAL and xdg-terminal-exec first; fall back to gsettings and
-    // desktop defaults even if $TERMINAL is set to an unresolvable command.
+    // Collect all resolved automatic PTY-bridge candidates in priority order so
+    // an installed-but-unusable terminal falls back to the next automatic one.
+    let mut viewers = Vec::new();
+    let mut xterm_fallback = None;
+    let mut consider = |cmd: &str, resolve: &mut dyn FnMut(&str) -> Option<PathBuf>| {
+        let Some(executable) = resolve(cmd) else {
+            tried.push(format!("{cmd}: not found on PATH"));
+            return;
+        };
+        let kind = TerminalKind::from_executable(&executable);
+        if kind == TerminalKind::Xterm {
+            if !has_x11 {
+                tried.push("xterm requires DISPLAY (not set under Wayland-only session)".into());
+            } else if xterm_fallback.is_none() {
+                xterm_fallback = Some(executable);
+            }
+            return;
+        }
+        let viewer = TerminalViewer::Cli { executable, kind };
+        if !viewers.contains(&viewer) {
+            viewers.push(viewer);
+        }
+    };
+
     for cmd in env_terminal
         .into_iter()
         .chain(std::iter::once("xdg-terminal-exec"))
     {
-        if let Some(selected) =
-            try_linux_candidate(cmd, false, is_codex, has_x11, &mut resolve, &mut tried)?
-        {
-            return Ok(selected);
-        }
+        consider(cmd, &mut resolve);
     }
-
-    if let Some(term) = query_gsettings()
-        && let Some(selected) =
-            try_linux_candidate(&term, false, is_codex, has_x11, &mut resolve, &mut tried)?
-    {
-        return Ok(selected);
+    if let Some(term) = query_gsettings() {
+        consider(&term, &mut resolve);
     }
-
     for cmd in std::iter::once("x-terminal-emulator")
         .chain(LINUX_MODERN_TERMINALS.iter().copied())
         .chain(std::iter::once("xterm"))
     {
-        if let Some(selected) =
-            try_linux_candidate(cmd, false, is_codex, has_x11, &mut resolve, &mut tried)?
-        {
-            return Ok(selected);
-        }
+        consider(cmd, &mut resolve);
+    }
+
+    if !viewers.is_empty() {
+        let spec = if is_codex {
+            WindowSpec::UnixPtyBridgeWithBackend {
+                slave_path: PathBuf::new(),
+            }
+        } else {
+            WindowSpec::UnixPtyBridge
+        };
+        return Ok(SelectedWindow { spec, viewers });
+    }
+    if let Some(executable) = xterm_fallback {
+        let spec = if is_codex {
+            WindowSpec::UnixTerminalWithBackend {
+                executable,
+                adapter: TerminalAdapter::Xterm,
+            }
+        } else {
+            WindowSpec::UnixTerminal {
+                executable,
+                adapter: TerminalAdapter::Xterm,
+            }
+        };
+        return Ok(SelectedWindow {
+            spec,
+            viewers: Vec::new(),
+        });
     }
 
     Err(unavailable(tried))
@@ -456,10 +496,12 @@ fn run_bounded_stdout(
     timeout: std::time::Duration,
 ) -> Option<String> {
     use std::{
-        io::Read as _,
+        io::{ErrorKind, Read as _},
+        os::fd::AsRawFd as _,
         process::{Command, Stdio},
-        time::{Duration, Instant},
+        time::Instant,
     };
+    const MAX_BYTES: usize = 4096;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -467,32 +509,73 @@ fn run_bounded_stdout(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    if se_proc::pty_bridge::set_nonblocking(stdout.as_raw_fd()).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let stdout_fd = stdout.as_raw_fd();
     let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 512];
+    let mut eof = false;
+    let mut exit_status = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
+        if !eof && buf.len() < MAX_BYTES {
+            loop {
+                let cap = (MAX_BYTES - buf.len()).min(chunk.len());
+                if cap == 0 {
+                    eof = true;
+                    break;
                 }
-                let mut buf = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(4096).read_to_end(&mut buf);
+                match stdout.read(&mut chunk[..cap]) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
                 }
-                return String::from_utf8(buf).ok();
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
+        }
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit_status = Some(status),
+                Ok(None) => {}
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
+        }
+        if let Some(status) = exit_status
+            && eof
+        {
+            return status.success().then(|| String::from_utf8(buf).ok())?;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let wait_ms = rem.as_millis().clamp(1, 20) as i32;
+        if !eof {
+            if se_proc::pty_bridge::poll_readable(stdout_fd, wait_ms).is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
         }
     }
 }
@@ -592,9 +675,18 @@ fn select_macos_with_resolver(
             }
         }
     };
+    let mut viewers = vec![viewer];
+    if config_terminal.is_empty() {
+        let terminal_app = TerminalViewer::MacOsApp {
+            app_name: "Terminal".into(),
+        };
+        if !viewers.contains(&terminal_app) {
+            viewers.push(terminal_app);
+        }
+    }
     Ok(SelectedWindow {
         spec: WindowSpec::UnixPtyBridge,
-        viewer: Some(viewer),
+        viewers,
     })
 }
 
