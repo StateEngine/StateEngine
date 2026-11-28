@@ -568,33 +568,8 @@ fn render_external_output(
     Ok(())
 }
 
-fn is_terminal_unsafe_char(ch: char) -> bool {
-    ch.is_control()
-        || matches!(
-            ch,
-            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-        )
-}
-
 fn quote_terminal_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            c if is_terminal_unsafe_char(c) => {
-                if c.is_control() {
-                    out.extend(c.escape_default());
-                } else {
-                    out.extend(c.escape_unicode());
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    format!("{raw:?}")
 }
 
 fn write_peer_binary(
@@ -624,10 +599,16 @@ mod tests {
         assert_eq!(with_newline, r#""/tmp/a\nb""#);
         assert_eq!(with_literal_backslash_n, r#""/tmp/a\\nb""#);
 
-        let bidi = quote_terminal_text("/tmp/\u{202E}fake\x1b[31m\"x");
-        assert!(!bidi.contains('\u{202E}'));
-        assert!(!bidi.contains('\x1b'));
-        assert!(bidi.contains(r"\u{202e}"));
-        assert!(bidi.contains(r#"\""#));
+        let tricky = quote_terminal_text("/tmp/\u{202E}\u{200B}\u{2028}\u{2029}fake\x1b[31m\"x");
+        assert!(!tricky.contains('\u{202E}'));
+        assert!(!tricky.contains('\u{200B}'));
+        assert!(!tricky.contains('\u{2028}'));
+        assert!(!tricky.contains('\u{2029}'));
+        assert!(!tricky.contains('\x1b'));
+        assert!(tricky.contains(r"\u{202e}"));
+        assert!(tricky.contains(r"\u{200b}"));
+        assert!(tricky.contains(r"\u{2028}"));
+        assert!(tricky.contains(r"\u{2029}"));
+        assert!(tricky.contains(r#"\""#));
     }
 }

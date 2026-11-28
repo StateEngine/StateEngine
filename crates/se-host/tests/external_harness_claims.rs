@@ -596,6 +596,14 @@ fn macos_distinct_binary_external_claim_is_refused() -> Check {
             return Err("macOS must refuse non-se distinct-binary external claims".into());
         };
         assert!(
+            matches!(
+                err.body.detail(),
+                se_types::Detail::UsageInvalidValue(detail)
+                    if detail.argument == "external seat bridge"
+            ),
+            "expected UsageInvalidValue for external seat bridge, got: {err}"
+        );
+        assert!(
             err.to_string().contains("macOS"),
             "expected explicit macOS mapped-image refusal, got: {err}"
         );
