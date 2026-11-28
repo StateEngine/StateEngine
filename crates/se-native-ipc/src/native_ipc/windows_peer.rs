@@ -131,7 +131,7 @@ fn check_live(process: &OwnedHandle) -> IpcNativeResult<()> {
 
 const WINDOWS_PEER_ACCESS_DENIED: &str = "access denied inspecting IPC peer process; the client and runtime may be running under different Windows accounts, privilege levels, or sessions — match the runtime's Windows account and privilege level (for example, use a non-elevated session when the runtime was started as a standard user)";
 
-fn classify_peer_access_denied(cause: IpcNativeError) -> IpcNativeError {
+fn classify_peer_access_denied(mut cause: IpcNativeError) -> IpcNativeError {
     const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
     let denied = cause.source.kind() == io::ErrorKind::PermissionDenied
         || matches!(
@@ -139,14 +139,9 @@ fn classify_peer_access_denied(cause: IpcNativeError) -> IpcNativeError {
             Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == STATUS_ACCESS_DENIED
         );
     if denied {
-        return IpcNativeError {
-            code: IpcNativeErrorCode::UnsafeEndpoint,
-            operation: cause.operation,
-            source: io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{WINDOWS_PEER_ACCESS_DENIED} ({})", cause.source),
-            ),
-        };
+        // Keep `Unreadable` and the original OS error intact so callers and
+        // teardown checks still observe both `Unreadable` and raw OS error 5.
+        cause.operation = WINDOWS_PEER_ACCESS_DENIED;
     }
     cause
 }
@@ -231,7 +226,11 @@ mod tests {
             "pin IPC peer process",
             io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32),
         ));
-        assert_eq!(denied.code, IpcNativeErrorCode::UnsafeEndpoint);
+        assert_eq!(denied.code, IpcNativeErrorCode::Unreadable);
+        assert_eq!(
+            denied.source.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED as i32)
+        );
         let text = denied.to_string();
         assert!(text.contains("different Windows accounts, privilege levels, or sessions"));
         assert!(text.contains("match the runtime's Windows account and privilege level"));
@@ -240,7 +239,11 @@ mod tests {
             "verify IPC peer executable mapping",
             io::Error::from_raw_os_error(0xC000_0022_u32 as i32),
         ));
-        assert_eq!(nt_denied.code, IpcNativeErrorCode::UnsafeEndpoint);
+        assert_eq!(nt_denied.code, IpcNativeErrorCode::Unreadable);
+        assert_eq!(
+            nt_denied.source.raw_os_error(),
+            Some(0xC000_0022_u32 as i32)
+        );
         assert!(
             nt_denied
                 .to_string()

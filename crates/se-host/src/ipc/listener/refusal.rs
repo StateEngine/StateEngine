@@ -66,10 +66,16 @@ fn peer_safe_prechallenge_error(error: &SeError) -> SeError {
         .source()
         .and_then(|src| src.downcast_ref::<IpcNativeError>())
     {
+        const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+        const WINDOWS_STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+        let access_denied = native.source.kind() == std::io::ErrorKind::PermissionDenied
+            || (cfg!(windows)
+                && matches!(
+                    native.source.raw_os_error(),
+                    Some(WINDOWS_ERROR_ACCESS_DENIED | WINDOWS_STATUS_ACCESS_DENIED)
+                ));
         return match native.code {
-            IpcNativeErrorCode::UnsafeEndpoint
-                if native.source.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
+            IpcNativeErrorCode::Unreadable if access_denied => {
                 SeError::new(se_types::Detail::IpcUnavailable(
                     se_types::details::IpcUnavailable {
                         endpoint: "protected local endpoint".into(),
@@ -205,7 +211,7 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
         })?;
         let peer_error = crate::client::lease::native_error(se_proc::native_ipc::IpcNativeError {
-            code: se_proc::native_ipc::IpcNativeErrorCode::UnsafeEndpoint,
+            code: se_proc::native_ipc::IpcNativeErrorCode::Unreadable,
             operation: "pin IPC peer process",
             source: std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
