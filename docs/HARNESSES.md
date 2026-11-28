@@ -251,9 +251,35 @@ instead of losing the saved selection.
 
 ## Waking external agents
 
-An external seat (`se agent add NAME --external`, connected through
-`se mcp --as NAME`) is driven by your own runner, so StateEngine cannot see its
-turns. Give the runner this loop:
+An external seat (`se agent add NAME --external`, connected either through
+`se mcp --as NAME` or directly by a native external harness binary over local
+IPC v1) is driven by your own runner, so StateEngine cannot see its turns.
+
+### Native external harness binaries
+
+A standalone harness binary does not need Owner credentials or a child
+`se mcp` process to bind an `--external` seat:
+
+1. Connect to the local host over IPC v1 with `external_claim`
+   (`ExternalClaimBootstrap`) from the same OS user account as the host, then
+   send `claim_open` and park on `claim_wait`.
+2. Review the pending claim with `se external list`, which displays the
+   claiming binary's observed executable path and `peer_image_sha256` digest,
+   and approve it out of band with `se external approve <claim-id>`.
+3. Approval pins that exact `peer_image_sha256` onto the active lease and
+   delivers an `external_session` capability over the parked claim connection
+   (keep that witness connection open for the lifetime of the seat).
+4. Present `external_session` on subsequent IPC connections for the external
+   seat allowlist (including `session.publish_turn`), `mail_wait`,
+   `session_activity`, and `events.subscribe`. Every admission checks both the
+   native OS principal and `peer_image_sha256`, so a leaked capability
+   presented by any other binary is refused.
+
+See [docs/IPC.md](IPC.md) for the exact wire frames.
+
+### Runner mail-wait loop
+
+Give the runner this loop:
 
 1. Wait for mail: `se msg wait --as NAME --after CURSOR --json`. Pass the cursor
    from the previous `messages` result; omit `--after` the first time.
