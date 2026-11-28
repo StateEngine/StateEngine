@@ -129,7 +129,7 @@ fn check_live(process: &OwnedHandle) -> IpcNativeResult<()> {
     ))
 }
 
-const WINDOWS_PEER_ACCESS_DENIED: &str = "access denied inspecting IPC peer process; the client and runtime may be running at different Windows privilege levels or sessions (for example, an elevated/Administrator terminal or SSH session connecting to a standard-user runtime) — run from the same non-elevated user session";
+const WINDOWS_PEER_ACCESS_DENIED: &str = "access denied inspecting IPC peer process; the client and runtime may be running under different Windows accounts, privilege levels, or sessions — match the runtime's Windows account and privilege level (for example, use a non-elevated session when the runtime was started as a standard user)";
 
 fn classify_peer_access_denied(cause: IpcNativeError) -> IpcNativeError {
     const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
@@ -233,8 +233,8 @@ mod tests {
         ));
         assert_eq!(denied.code, IpcNativeErrorCode::UnsafeEndpoint);
         let text = denied.to_string();
-        assert!(text.contains("different Windows privilege levels or sessions"));
-        assert!(text.contains("non-elevated user session"));
+        assert!(text.contains("different Windows accounts, privilege levels, or sessions"));
+        assert!(text.contains("match the runtime's Windows account and privilege level"));
 
         let nt_denied = classify_peer_access_denied(error(
             "verify IPC peer executable mapping",
@@ -244,7 +244,7 @@ mod tests {
         assert!(
             nt_denied
                 .to_string()
-                .contains("different Windows privilege levels or sessions")
+                .contains("different Windows accounts, privilege levels, or sessions")
         );
 
         let generic = classify_peer_access_denied(error(
@@ -252,6 +252,10 @@ mod tests {
             io::Error::other("other failure"),
         ));
         assert_eq!(generic.code, IpcNativeErrorCode::Unreadable);
-        assert!(!generic.to_string().contains("non-elevated user session"));
+        assert!(
+            !generic
+                .to_string()
+                .contains("match the runtime's Windows account and privilege level")
+        );
     }
 }

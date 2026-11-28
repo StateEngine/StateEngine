@@ -55,14 +55,99 @@ pub(super) async fn send_refusal(
     Ok(())
 }
 
+/// Project a host-side pre-challenge failure into a fixed allowlist of
+/// peer-safe refusal bodies so unauthenticated peers never see raw host
+/// diagnostics, paths, or internal error strings.
+fn peer_safe_prechallenge_error(error: &SeError) -> SeError {
+    use se_proc::native_ipc::{IpcNativeError, IpcNativeErrorCode};
+    use std::error::Error as _;
+
+    if let Some(native) = error
+        .source()
+        .and_then(|src| src.downcast_ref::<IpcNativeError>())
+    {
+        return match native.code {
+            IpcNativeErrorCode::UnsafeEndpoint
+                if native.source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                SeError::new(se_types::Detail::IpcUnavailable(
+                    se_types::details::IpcUnavailable {
+                        endpoint: "protected local endpoint".into(),
+                        reason: "peer process inspection was denied by the OS; match the runtime's Windows account and privilege level (for example, use a non-elevated session when the runtime was started as a standard user) and retry".into(),
+                    },
+                ))
+            }
+            IpcNativeErrorCode::UnsafeEndpoint => SeError::new(se_types::Detail::IpcUnavailable(
+                se_types::details::IpcUnavailable {
+                    endpoint: "protected local endpoint".into(),
+                    reason: "peer does not match the runtime's native OS account; connect from the same user account and session as the runtime".into(),
+                },
+            )),
+            IpcNativeErrorCode::PeerChanged => {
+                let mut err = SeError::new(se_types::Detail::IpcUnavailable(
+                    se_types::details::IpcUnavailable {
+                        endpoint: "protected local endpoint".into(),
+                        reason: "peer process identity changed during handshake verification; reconnect and retry the original request key".into(),
+                    },
+                ));
+                err.body = err.body.with_retry(se_types::Retry::AfterReread);
+                err
+            }
+            IpcNativeErrorCode::TimedOut => SeError::new(se_types::Detail::IpcUnavailable(
+                se_types::details::IpcUnavailable {
+                    endpoint: "protected local endpoint".into(),
+                    reason: "native peer verification timed out before challenge; reconnect and retry".into(),
+                },
+            )),
+            IpcNativeErrorCode::Cancelled => {
+                SeError::new(se_types::Detail::Cancelled(se_types::details::Cancelled {
+                    op: "local IPC handshake".into(),
+                }))
+            }
+            IpcNativeErrorCode::AlreadyExists
+            | IpcNativeErrorCode::Unreadable
+            | IpcNativeErrorCode::Unsupported => SeError::new(se_types::Detail::IpcUnavailable(
+                se_types::details::IpcUnavailable {
+                    endpoint: "protected local endpoint".into(),
+                    reason: "native peer verification failed before challenge; reconnect from a supported local client running as the same user account".into(),
+                },
+            )),
+        };
+    }
+
+    match error.body.detail() {
+        se_types::Detail::Cancelled(_) => {
+            SeError::new(se_types::Detail::Cancelled(se_types::details::Cancelled {
+                op: "local IPC handshake".into(),
+            }))
+        }
+        se_types::Detail::DeadlineExceeded(d) => SeError::new(se_types::Detail::DeadlineExceeded(
+            se_types::details::DeadlineExceeded {
+                op: "local IPC handshake".into(),
+                deadline_ms: d.deadline_ms,
+            },
+        )),
+        se_types::Detail::StoreBusy(_) => capacity_error("IPC pre-authentication capacity is occupied"),
+        _ => SeError::new(se_types::Detail::IpcUnavailable(
+            se_types::details::IpcUnavailable {
+                endpoint: "protected local endpoint".into(),
+                reason: "native peer verification failed before challenge; reconnect from a supported local client running as the same user account".into(),
+            },
+        )),
+    }
+}
+
 /// Best-effort typed `HelloRefusal` before challenge send so clients see an
-/// actionable error instead of a silent 0-byte EOF when peer verification fails.
+/// actionable, redacted error instead of a silent 0-byte EOF when peer
+/// verification fails. Delivery is best-effort if the peer disconnected or the
+/// handshake deadline already expired.
 pub(super) async fn send_prechallenge_refusal(
     stream: &NativeStream,
     error: &SeError,
     deadline: &Deadline,
 ) {
-    let frame = se_types::ErrorEnvelope::new(error.body.clone(), &se_types::RenderCx::default())
+    let public = peer_safe_prechallenge_error(error);
+    let frame = se_types::ErrorEnvelope::new(public.body, &se_types::RenderCx::default())
         .ok()
         .and_then(|envelope| auth::encode_hello_refusal(&envelope).ok());
     if let Some(frame) = frame {
@@ -119,12 +204,14 @@ mod tests {
             timeout: std::time::Duration::from_secs(5),
             cancelled: Arc::new(AtomicBool::new(false)),
         })?;
-        let peer_error = SeError::new(se_types::Detail::IpcUnavailable(
-            se_types::details::IpcUnavailable {
-                endpoint: "protected local endpoint".into(),
-                reason: "access denied inspecting IPC peer process; run from the same non-elevated user session".into(),
-            },
-        ));
+        let peer_error = crate::client::lease::native_error(se_proc::native_ipc::IpcNativeError {
+            code: se_proc::native_ipc::IpcNativeErrorCode::UnsafeEndpoint,
+            operation: "pin IPC peer process",
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "secret-internal-path: access denied",
+            ),
+        });
         let send_task = tokio::spawn({
             let deadline = deadline.clone();
             async move {
@@ -150,7 +237,12 @@ mod tests {
             err.body.detail(),
             se_types::Detail::IpcUnavailable(_)
         ));
-        assert!(err.to_string().contains("non-elevated user session"));
+        let rendered = err.to_string();
+        assert!(rendered.contains("match the runtime's Windows account and privilege level"));
+        assert!(
+            !rendered.contains("secret-internal-path"),
+            "raw host error must not leak to unauthenticated peer: {rendered}"
+        );
         Ok(())
     }
 }
