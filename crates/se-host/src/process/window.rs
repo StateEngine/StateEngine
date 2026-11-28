@@ -60,6 +60,16 @@ pub(crate) enum TerminalKind {
 #[cfg(unix)]
 impl TerminalKind {
     pub(crate) fn from_executable(path: &Path) -> Self {
+        if let Ok(resolved) = std::fs::canonicalize(path) {
+            let kind = Self::from_file_name(&resolved);
+            if kind != Self::GenericDashE {
+                return kind;
+            }
+        }
+        Self::from_file_name(path)
+    }
+
+    fn from_file_name(path: &Path) -> Self {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -284,6 +294,9 @@ const LINUX_MODERN_TERMINALS: &[&str] = &[
 ];
 
 #[cfg(target_os = "linux")]
+const GSETTINGS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(target_os = "linux")]
 fn select_linux(plan: &LaunchPlan, configuration: &ConfigFile) -> Result<SelectedWindow> {
     let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
@@ -291,17 +304,11 @@ fn select_linux(plan: &LaunchPlan, configuration: &ConfigFile) -> Result<Selecte
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let gsettings_term =
-        if configuration.launch.terminal.trim().is_empty() && env_terminal.is_none() {
-            query_gnome_default_terminal()
-        } else {
-            None
-        };
     select_linux_with_resolver(
         plan.profile.provider == se_store::Provider::Codex,
         configuration.launch.terminal.trim(),
         env_terminal.as_deref(),
-        gsettings_term.as_deref(),
+        query_gnome_default_terminal,
         has_wayland,
         has_x11,
         |cmd| super::launch_util::resolve_command(cmd).ok(),
@@ -309,11 +316,62 @@ fn select_linux(plan: &LaunchPlan, configuration: &ConfigFile) -> Result<Selecte
 }
 
 #[cfg(target_os = "linux")]
+fn try_linux_candidate(
+    cmd: &str,
+    explicit: bool,
+    is_codex: bool,
+    has_x11: bool,
+    resolve: &mut impl FnMut(&str) -> Option<PathBuf>,
+    tried: &mut Vec<String>,
+) -> Result<Option<SelectedWindow>> {
+    let Some(executable) = resolve(cmd) else {
+        tried.push(format!("{cmd}: not found on PATH"));
+        if explicit {
+            return Err(unavailable(std::mem::take(tried)));
+        }
+        return Ok(None);
+    };
+    let kind = TerminalKind::from_executable(&executable);
+    if kind == TerminalKind::Xterm {
+        if !has_x11 {
+            tried.push("xterm requires DISPLAY (not set under Wayland-only session)".into());
+            if explicit {
+                return Err(unavailable(std::mem::take(tried)));
+            }
+            return Ok(None);
+        }
+        let spec = if is_codex {
+            WindowSpec::UnixTerminalWithBackend {
+                executable,
+                adapter: TerminalAdapter::Xterm,
+            }
+        } else {
+            WindowSpec::UnixTerminal {
+                executable,
+                adapter: TerminalAdapter::Xterm,
+            }
+        };
+        return Ok(Some(SelectedWindow { spec, viewer: None }));
+    }
+    let spec = if is_codex {
+        WindowSpec::UnixPtyBridgeWithBackend {
+            slave_path: PathBuf::new(),
+        }
+    } else {
+        WindowSpec::UnixPtyBridge
+    };
+    Ok(Some(SelectedWindow {
+        spec,
+        viewer: Some(TerminalViewer::Cli { executable, kind }),
+    }))
+}
+
+#[cfg(target_os = "linux")]
 fn select_linux_with_resolver(
     is_codex: bool,
     config_terminal: &str,
     env_terminal: Option<&str>,
-    gsettings_terminal: Option<&str>,
+    mut query_gsettings: impl FnMut() -> Option<String>,
     has_wayland: bool,
     has_x11: bool,
     mut resolve: impl FnMut(&str) -> Option<PathBuf>,
@@ -325,65 +383,49 @@ fn select_linux_with_resolver(
     }
 
     let mut tried = Vec::new();
-    let mut candidates: Vec<(String, bool)> = Vec::new();
     if !config_terminal.is_empty() {
-        candidates.push((config_terminal.to_owned(), true));
-    } else {
-        if let Some(term) = env_terminal {
-            candidates.push((term.to_owned(), false));
-        }
-        candidates.push(("xdg-terminal-exec".into(), false));
-        if let Some(term) = gsettings_terminal {
-            candidates.push((term.to_owned(), false));
-        }
-        candidates.push(("x-terminal-emulator".into(), false));
-        for &term in LINUX_MODERN_TERMINALS {
-            candidates.push((term.into(), false));
-        }
-        candidates.push(("xterm".into(), false));
+        return match try_linux_candidate(
+            config_terminal,
+            true,
+            is_codex,
+            has_x11,
+            &mut resolve,
+            &mut tried,
+        )? {
+            Some(selected) => Ok(selected),
+            None => Err(unavailable(tried)),
+        };
     }
 
-    for (cmd, explicit) in candidates {
-        let Some(executable) = resolve(&cmd) else {
-            tried.push(format!("{cmd}: not found on PATH"));
-            if explicit {
-                return Err(unavailable(tried));
-            }
-            continue;
-        };
-        let kind = TerminalKind::from_executable(&executable);
-        if kind == TerminalKind::Xterm {
-            if !has_x11 {
-                tried.push("xterm requires DISPLAY (not set under Wayland-only session)".into());
-                if explicit {
-                    return Err(unavailable(tried));
-                }
-                continue;
-            }
-            let spec = if is_codex {
-                WindowSpec::UnixTerminalWithBackend {
-                    executable,
-                    adapter: TerminalAdapter::Xterm,
-                }
-            } else {
-                WindowSpec::UnixTerminal {
-                    executable,
-                    adapter: TerminalAdapter::Xterm,
-                }
-            };
-            return Ok(SelectedWindow { spec, viewer: None });
+    // Check $TERMINAL and xdg-terminal-exec first; fall back to gsettings and
+    // desktop defaults even if $TERMINAL is set to an unresolvable command.
+    for cmd in env_terminal
+        .into_iter()
+        .chain(std::iter::once("xdg-terminal-exec"))
+    {
+        if let Some(selected) =
+            try_linux_candidate(cmd, false, is_codex, has_x11, &mut resolve, &mut tried)?
+        {
+            return Ok(selected);
         }
-        let spec = if is_codex {
-            WindowSpec::UnixPtyBridgeWithBackend {
-                slave_path: PathBuf::new(),
-            }
-        } else {
-            WindowSpec::UnixPtyBridge
-        };
-        return Ok(SelectedWindow {
-            spec,
-            viewer: Some(TerminalViewer::Cli { executable, kind }),
-        });
+    }
+
+    if let Some(term) = query_gsettings()
+        && let Some(selected) =
+            try_linux_candidate(&term, false, is_codex, has_x11, &mut resolve, &mut tried)?
+    {
+        return Ok(selected);
+    }
+
+    for cmd in std::iter::once("x-terminal-emulator")
+        .chain(LINUX_MODERN_TERMINALS.iter().copied())
+        .chain(std::iter::once("xterm"))
+    {
+        if let Some(selected) =
+            try_linux_candidate(cmd, false, is_codex, has_x11, &mut resolve, &mut tried)?
+        {
+            return Ok(selected);
+        }
     }
 
     Err(unavailable(tried))
@@ -391,31 +433,78 @@ fn select_linux_with_resolver(
 
 #[cfg(target_os = "linux")]
 fn query_gnome_default_terminal() -> Option<String> {
-    let output = std::process::Command::new("gsettings")
-        .args([
+    if !std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let raw = run_bounded_stdout(
+        "gsettings",
+        &[
             "get",
             "org.gnome.desktop.default-applications.terminal",
             "exec",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8(output.stdout).ok()?;
+        ],
+        GSETTINGS_TIMEOUT,
+    )?;
     let trimmed = raw.trim().trim_matches('\'').trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+#[cfg(target_os = "linux")]
+fn run_bounded_stdout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::{
+        io::Read as _,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(4096).read_to_end(&mut buf);
+                }
+                return String::from_utf8(buf).ok();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn select_macos(_plan: &LaunchPlan, configuration: &ConfigFile) -> Result<SelectedWindow> {
+fn select_macos(plan: &LaunchPlan, configuration: &ConfigFile) -> Result<SelectedWindow> {
     let term_program = std::env::var("TERM_PROGRAM")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     select_macos_with_resolver(
+        plan.profile.provider == se_store::Provider::Codex,
         configuration.launch.terminal.trim(),
         term_program.as_deref(),
         |cmd| super::launch_util::resolve_command(cmd).ok(),
@@ -425,10 +514,20 @@ fn select_macos(_plan: &LaunchPlan, configuration: &ConfigFile) -> Result<Select
 #[cfg(any(target_os = "macos", all(test, unix)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn select_macos_with_resolver(
+    is_codex: bool,
     config_terminal: &str,
     term_program: Option<&str>,
     mut resolve: impl FnMut(&str) -> Option<PathBuf>,
 ) -> Result<SelectedWindow> {
+    if is_codex {
+        return Err(se_types::SeError::new(
+            se_types::Detail::ProviderIncompatible(se_types::details::ProviderIncompatible {
+                subject: "codex".into(),
+                reason: "this build cannot open an attended Codex window on macOS".into(),
+                next_step: "Use --detach for Codex on macOS, or initialize a project with Claude Code for an attended window.".into(),
+            }),
+        ));
+    }
     let chosen = if !config_terminal.is_empty() {
         config_terminal
     } else {
@@ -507,166 +606,5 @@ fn unavailable(tried: Vec<String>) -> se_types::SeError {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn linux_discovery_priority_and_wayland_without_display() -> Result<()> {
-        // 1. Wayland-only (no DISPLAY) succeeds with ptyxis (modern terminal).
-        let sel = select_linux_with_resolver(false, "", None, None, true, false, |cmd| {
-            (cmd == "ptyxis").then(|| PathBuf::from("/usr/bin/ptyxis"))
-        })?;
-        assert_eq!(sel.spec, WindowSpec::UnixPtyBridge);
-        assert_eq!(
-            sel.viewer,
-            Some(TerminalViewer::Cli {
-                executable: PathBuf::from("/usr/bin/ptyxis"),
-                kind: TerminalKind::Ptyxis,
-            })
-        );
-
-        // 2. Config override takes precedence over $TERMINAL and xdg-terminal-exec.
-        let sel = select_linux_with_resolver(
-            false,
-            "ghostty",
-            Some("kitty"),
-            Some("gnome-terminal"),
-            true,
-            true,
-            |cmd| Some(PathBuf::from(format!("/usr/bin/{cmd}"))),
-        )?;
-        assert_eq!(
-            sel.viewer,
-            Some(TerminalViewer::Cli {
-                executable: PathBuf::from("/usr/bin/ghostty"),
-                kind: TerminalKind::Ghostty,
-            })
-        );
-
-        // 3. Explicit xterm keeps native TerminalAdapter::Xterm on X11.
-        let sel = select_linux_with_resolver(false, "xterm", None, None, false, true, |cmd| {
-            (cmd == "xterm").then(|| PathBuf::from("/usr/bin/xterm"))
-        })?;
-        assert_eq!(
-            sel.spec,
-            WindowSpec::UnixTerminal {
-                executable: PathBuf::from("/usr/bin/xterm"),
-                adapter: TerminalAdapter::Xterm,
-            }
-        );
-        assert!(sel.viewer.is_none());
-
-        // 4. Neither WAYLAND_DISPLAY nor DISPLAY refuses cleanly.
-        let err = select_linux_with_resolver(false, "", None, None, false, false, |_| {
-            Some(PathBuf::from("/usr/bin/ptyxis"))
-        })
-        .err()
-        .ok_or_else(|| se_types::SeError::invalid("test", "missing display must refuse"))?;
-        assert_eq!(err.code(), se_types::Code::WindowUnavailable);
-
-        // 5. xdg-terminal-exec beats gsettings and modern list when $TERMINAL is unset.
-        let sel = select_linux_with_resolver(
-            true,
-            "",
-            None,
-            Some("gnome-terminal"),
-            true,
-            true,
-            |cmd| Some(PathBuf::from(format!("/usr/bin/{cmd}"))),
-        )?;
-        assert!(matches!(
-            sel.spec,
-            WindowSpec::UnixPtyBridgeWithBackend { .. }
-        ));
-        assert_eq!(
-            sel.viewer,
-            Some(TerminalViewer::Cli {
-                executable: PathBuf::from("/usr/bin/xdg-terminal-exec"),
-                kind: TerminalKind::XdgTerminalExec,
-            })
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn terminal_exec_flags_and_zero_secret_in_argv() -> Result<()> {
-        let se = Path::new("/usr/local/bin/se");
-        let dir = Path::new("/tmp/se-pty-0123456789abcdef");
-        let cases: &[(&str, TerminalKind, &[&str])] = &[
-            ("xdg-terminal-exec", TerminalKind::XdgTerminalExec, &["--"]),
-            ("ptyxis", TerminalKind::Ptyxis, &["--title", "agent", "--"]),
-            (
-                "gnome-terminal",
-                TerminalKind::GnomeTerminal,
-                &["--title=agent", "--"],
-            ),
-            (
-                "konsole",
-                TerminalKind::Konsole,
-                &["-p", "tabtitle=agent", "-e"],
-            ),
-            ("ghostty", TerminalKind::Ghostty, &["--title=agent", "-e"]),
-            ("kitty", TerminalKind::Kitty, &["--title", "agent", "--"]),
-            (
-                "alacritty",
-                TerminalKind::Alacritty,
-                &["--title", "agent", "-e"],
-            ),
-            ("wezterm", TerminalKind::WezTerm, &["start", "--"]),
-            ("foot", TerminalKind::Foot, &["--title", "agent", "--"]),
-            (
-                "xfce4-terminal",
-                TerminalKind::Xfce4Terminal,
-                &["--title", "agent", "-x"],
-            ),
-        ];
-        for &(name, kind, expected_prefix) in cases {
-            let viewer = TerminalViewer::Cli {
-                executable: PathBuf::from(format!("/usr/bin/{name}")),
-                kind,
-            };
-            let (prog, args) = viewer.build_command(se, dir, "agent")?;
-            assert_eq!(prog, PathBuf::from(format!("/usr/bin/{name}")));
-            let strs: Vec<String> = args
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            for (i, exp) in expected_prefix.iter().enumerate() {
-                assert_eq!(&strs[i], exp, "flag mismatch for {name}");
-            }
-            assert_eq!(strs[strs.len() - 3], "/usr/local/bin/se");
-            assert_eq!(strs[strs.len() - 2], "__pty-attach");
-            assert_eq!(strs[strs.len() - 1], "/tmp/se-pty-0123456789abcdef");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn macos_discovery_selects_default_or_configured_terminal() -> Result<()> {
-        let def = select_macos_with_resolver("", None, |_| None)?;
-        assert_eq!(
-            def.viewer,
-            Some(TerminalViewer::MacOsApp {
-                app_name: "Terminal".into(),
-            })
-        );
-        let iterm = select_macos_with_resolver("", Some("iTerm.app"), |_| None)?;
-        assert_eq!(
-            iterm.viewer,
-            Some(TerminalViewer::MacOsApp {
-                app_name: "iTerm".into(),
-            })
-        );
-        let ghostty = select_macos_with_resolver("ghostty", Some("Apple_Terminal"), |cmd| {
-            (cmd == "ghostty").then(|| PathBuf::from("/opt/homebrew/bin/ghostty"))
-        })?;
-        assert_eq!(
-            ghostty.viewer,
-            Some(TerminalViewer::Cli {
-                executable: PathBuf::from("/opt/homebrew/bin/ghostty"),
-                kind: TerminalKind::Ghostty,
-            })
-        );
-        Ok(())
-    }
-}
+#[path = "../../tests/support/window_tests.rs"]
+mod tests;

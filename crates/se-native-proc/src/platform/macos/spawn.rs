@@ -142,9 +142,10 @@ impl Attributes {
             libc::posix_spawnattr_setsigdefault(&mut value.0, &mask)
         })?;
         let group_flag = if new_session {
-            // POSIX_SPAWN_SETSID creates a new session and sets pgid == pid atomically,
-            // enabling TIOCSCTTY on the child's private PTY slave.
-            libc::POSIX_SPAWN_SETSID
+            // macOS <spawn.h> POSIX_SPAWN_SETSID (0x0400, macOS 10.15+); not exported by libc 0.2.191 on Apple.
+            // Creates a new session and sets pgid == pid atomically, enabling TIOCSCTTY on the PTY slave.
+            const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
+            POSIX_SPAWN_SETSID as _
         } else {
             // SAFETY: zero requests the new child's own PID as its process group.
             check("posix_spawnattr_setpgroup", unsafe {

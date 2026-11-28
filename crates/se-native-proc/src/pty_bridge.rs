@@ -1,6 +1,6 @@
-//! Safe Unix PTY, peer-UID, poll, termios, and SIGWINCH primitives for the
-//! contained desktop terminal PTY bridge. All `unsafe` FFI stays isolated here
-//! so `se-proc` and `se-host` remain `#![forbid(unsafe_code)]`.
+//! Safe Unix PTY, peer-UID, poll, termios, signal, and framed codec primitives
+//! for the contained desktop terminal PTY bridge. All `unsafe` FFI stays
+//! isolated here so `se-proc` and `se-host` remain `#![forbid(unsafe_code)]`.
 #![cfg(unix)]
 
 use std::{
@@ -12,12 +12,14 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    time::Instant,
 };
 
 pub const PTY_BRIDGE_TAG_DATA: u8 = 0x01;
 pub const PTY_BRIDGE_TAG_RESIZE: u8 = 0x02;
 pub const PTY_BRIDGE_TAG_EOF: u8 = 0x03;
+pub const PTY_BRIDGE_HANDSHAKE_LEN: usize = 36;
 pub const PTY_BRIDGE_MAX_CHUNK: usize = 16 * 1024;
 
 pub struct PtyPair {
@@ -132,7 +134,20 @@ pub fn open_nofollow_readonly(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-pub fn set_winsize(master_fd: RawFd, cols: u16, rows: u16) {
+pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: live FD, read then set O_NONBLOCK.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: live FD and preserved flags with O_NONBLOCK added.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn set_winsize(master_fd: RawFd, cols: u16, rows: u16) -> io::Result<()> {
     let ws = libc::winsize {
         ws_row: rows,
         ws_col: cols,
@@ -140,9 +155,10 @@ pub fn set_winsize(master_fd: RawFd, cols: u16, rows: u16) {
         ws_ypixel: 0,
     };
     // SAFETY: live PTY master FD and initialized winsize struct.
-    unsafe {
-        let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
+    if unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws) } < 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 pub fn read_winsize(fd: RawFd) -> io::Result<(u16, u16)> {
@@ -155,17 +171,29 @@ pub fn read_winsize(fd: RawFd) -> io::Result<(u16, u16)> {
     Ok((ws.ws_col, ws.ws_row))
 }
 
-pub fn current_stdin_winsize() -> (u16, u16) {
-    match read_winsize(libc::STDIN_FILENO) {
-        Ok((cols, rows)) if cols > 0 && rows > 0 => (cols, rows),
-        _ => (120, 40),
+/// Require a real TTY on `fd` with nonzero dimensions before claiming readiness.
+pub fn require_tty_winsize(fd: RawFd) -> io::Result<(u16, u16)> {
+    // SAFETY: isatty is safe on any FD.
+    if unsafe { libc::isatty(fd) } != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PTY attach requires a real controlling TTY on stdin",
+        ));
     }
+    let (cols, rows) = read_winsize(fd)?;
+    if cols == 0 || rows == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "controlling TTY reported zero window dimensions",
+        ));
+    }
+    Ok((cols, rows))
 }
 
-pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+pub fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     // SAFETY: valid single pollfd and bounded timeout.
@@ -178,6 +206,10 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
         return Err(err);
     }
     Ok(rc > 0)
+}
+
+pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+    poll_fd(fd, libc::POLLIN, timeout_ms)
 }
 
 pub fn poll_two(fd0: RawFd, fd1: RawFd, timeout_ms: i32) -> io::Result<(bool, bool)> {
@@ -206,68 +238,222 @@ pub fn poll_two(fd0: RawFd, fd1: RawFd, timeout_ms: i32) -> io::Result<(bool, bo
     Ok(((fds[0].revents & mask) != 0, (fds[1].revents & mask) != 0))
 }
 
-static SIGWINCH_PIPE_W: AtomicI32 = AtomicI32::new(-1);
+/// Read exact bytes from a nonblocking `UnixStream` before `deadline`.
+pub fn read_exact_until(
+    stream: &mut UnixStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let fd = stream.as_raw_fd();
+    let mut pos = 0;
+    while pos < buf.len() {
+        match stream.read(&mut buf[pos..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed during handshake",
+                ));
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "handshake deadline elapsed",
+                    ));
+                }
+                let ms = rem.as_millis().clamp(1, 50) as i32;
+                let _ = poll_readable(fd, ms)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
-extern "C" fn handle_sigwinch(_sig: libc::c_int) {
-    let fd = SIGWINCH_PIPE_W.load(Ordering::Relaxed);
+/// Write all bytes to a nonblocking FD, polling with 50ms slices so cancellation
+/// unblocks promptly without wedging on a stalled peer.
+pub fn write_all_cancellable(
+    fd: RawFd,
+    mut writer: impl Write,
+    data: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut pos = 0;
+    while pos < data.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "bridge cancelled",
+            ));
+        }
+        match writer.write(&data[pos..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "bridge write zero",
+                ));
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let _ = poll_fd(fd, libc::POLLOUT, 50)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Shared framed codec: write `[tag: u8][len: u32 BE][payload]` (blocking or nonblocking).
+pub fn write_frame_cancellable(
+    stream: &mut UnixStream,
+    tag: u8,
+    payload: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let fd = stream.as_raw_fd();
+    let mut header = [0u8; 5];
+    header[0] = tag;
+    header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    write_all_cancellable(fd, &mut *stream, &header, cancel)?;
+    if !payload.is_empty() {
+        write_all_cancellable(fd, stream, payload, cancel)?;
+    }
+    Ok(())
+}
+
+/// Shared framed codec: read one frame from a blocking or nonblocking `UnixStream`.
+/// Returns `Ok(None)` ONLY on clean EOF at a frame boundary; I/O errors remain `Err`.
+pub fn read_frame_cancellable(
+    stream: &mut UnixStream,
+    buf: &mut Vec<u8>,
+    cancel: &AtomicBool,
+) -> io::Result<Option<u8>> {
+    let fd = stream.as_raw_fd();
+    let mut header = [0u8; 5];
+    if !read_exact_cancellable(fd, &mut *stream, &mut header, cancel, true)? {
+        return Ok(None);
+    }
+    let tag = header[0];
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len > PTY_BRIDGE_MAX_CHUNK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized PTY bridge frame",
+        ));
+    }
+    buf.resize(len, 0);
+    if len > 0 {
+        read_exact_cancellable(fd, stream, buf, cancel, false)?;
+    }
+    Ok(Some(tag))
+}
+
+fn read_exact_cancellable(
+    fd: RawFd,
+    mut reader: impl Read,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+    allow_eof_at_zero: bool,
+) -> io::Result<bool> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "bridge cancelled",
+            ));
+        }
+        match reader.read(&mut buf[pos..]) {
+            Ok(0) => {
+                if allow_eof_at_zero && pos == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated PTY bridge frame",
+                ));
+            }
+            Ok(n) => pos += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let _ = poll_readable(fd, 50)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+static SIGNAL_PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_signal(sig: libc::c_int) {
+    let fd = SIGNAL_PIPE_W.load(Ordering::Relaxed);
     if fd >= 0 {
-        let byte = [1u8];
+        let byte = if sig == libc::SIGWINCH { b'W' } else { b'T' };
         // SAFETY: write(2) is async-signal-safe; nonblocking self-pipe wakeup.
         unsafe {
-            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
         }
     }
 }
 
-struct TermiosGuard {
+/// RAII raw-mode guard for a real controlling TTY; always restores saved termios on drop.
+pub struct RawTerminal {
     fd: RawFd,
     saved: libc::termios,
-    active: bool,
 }
 
-impl TermiosGuard {
-    fn enter_raw(fd: RawFd) -> Self {
+impl RawTerminal {
+    pub fn enter(fd: RawFd) -> io::Result<Self> {
+        // SAFETY: isatty is safe on any FD.
+        if unsafe { libc::isatty(fd) } != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot enter raw mode on non-TTY stdin",
+            ));
+        }
         // SAFETY: termios is POD; tcgetattr initializes it.
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: live tty FD check.
-        if unsafe { libc::isatty(fd) != 1 || libc::tcgetattr(fd, &mut saved) < 0 } {
-            return Self {
-                fd,
-                saved,
-                active: false,
-            };
+        // SAFETY: live tty FD and valid output buffer.
+        if unsafe { libc::tcgetattr(fd, &mut saved) } < 0 {
+            return Err(io::Error::last_os_error());
         }
         let mut raw = saved;
-        // SAFETY: cfmakeraw operates on our local termios copy.
+        // SAFETY: cfmakeraw mutates our local termios copy.
         unsafe {
             libc::cfmakeraw(&mut raw);
         }
         // SAFETY: live tty FD and initialized raw termios.
-        let active = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) == 0 };
-        Self { fd, saved, active }
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd, saved })
     }
 }
 
-impl Drop for TermiosGuard {
+impl Drop for RawTerminal {
     fn drop(&mut self) {
-        if self.active {
-            // SAFETY: restore saved original termios cleanly on exit.
-            unsafe {
-                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
-            }
+        // SAFETY: restore saved original termios cleanly on normal exit or signal teardown.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
         }
     }
 }
 
-struct SigwinchPipe {
+pub struct SignalPipe {
     read_fd: RawFd,
     write_fd: RawFd,
+    prev: [(libc::c_int, libc::sigaction); 4],
 }
 
-impl SigwinchPipe {
-    fn install() -> io::Result<Self> {
+impl SignalPipe {
+    pub fn install() -> io::Result<Self> {
         let mut fds = [-1i32; 2];
-        // SAFETY: pipe creates two new descriptors.
+        // SAFETY: pipe creates two fresh descriptors.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -281,25 +467,64 @@ impl SigwinchPipe {
                 }
             }
         }
-        SIGWINCH_PIPE_W.store(fds[1], Ordering::Release);
-        // SAFETY: install async-signal-safe SIGWINCH handler with SA_RESTART.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = handle_sigwinch as *const () as usize;
-            action.sa_flags = libc::SA_RESTART;
-            libc::sigemptyset(&mut action.sa_mask);
-            let _ = libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut());
+        SIGNAL_PIPE_W.store(fds[1], Ordering::Release);
+        let sigs = [libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+        // SAFETY: sigaction is POD; initialized before sigaction() fills previous handlers.
+        let mut prev: [(libc::c_int, libc::sigaction); 4] = unsafe { std::mem::zeroed() };
+        for (slot, &sig) in prev.iter_mut().zip(&sigs) {
+            slot.0 = sig;
+            // SAFETY: install async-signal-safe handler and save previous action for restore.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handle_signal as *const () as usize;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                let _ = libc::sigaction(sig, &action, &mut slot.1);
+            }
         }
         Ok(Self {
             read_fd: fds[0],
             write_fd: fds[1],
+            prev,
         })
+    }
+
+    pub fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+
+    /// Drain pending signal notifications: returns `(saw_resize, saw_terminate)`.
+    pub fn drain(&self) -> (bool, bool) {
+        let mut buf = [0u8; 64];
+        let mut resize = false;
+        let mut terminate = false;
+        loop {
+            // SAFETY: nonblocking read from owned self-pipe.
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            for &b in &buf[..n as usize] {
+                if b == b'W' {
+                    resize = true;
+                } else {
+                    terminate = true;
+                }
+            }
+        }
+        (resize, terminate)
     }
 }
 
-impl Drop for SigwinchPipe {
+impl Drop for SignalPipe {
     fn drop(&mut self) {
-        SIGWINCH_PIPE_W.store(-1, Ordering::Release);
+        SIGNAL_PIPE_W.store(-1, Ordering::Release);
+        for &(sig, ref old) in &self.prev {
+            // SAFETY: restore previously saved signal action.
+            unsafe {
+                let _ = libc::sigaction(sig, old, std::ptr::null_mut());
+            }
+        }
         // SAFETY: close owned pipe descriptors.
         unsafe {
             let _ = libc::close(self.read_fd);
@@ -308,45 +533,10 @@ impl Drop for SigwinchPipe {
     }
 }
 
-fn write_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> io::Result<()> {
-    let mut header = [0u8; 5];
-    header[0] = tag;
-    header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    stream.write_all(&header)?;
-    if !payload.is_empty() {
-        stream.write_all(payload)?;
-    }
-    Ok(())
-}
-
-fn read_frame(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<Option<u8>> {
-    let mut header = [0u8; 5];
-    match stream.read_exact(&mut header) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let tag = header[0];
-    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > PTY_BRIDGE_MAX_CHUNK {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "oversized PTY bridge frame",
-        ));
-    }
-    buf.resize(len, 0);
-    if len > 0 {
-        stream.read_exact(buf)?;
-    }
-    Ok(Some(tag))
-}
-
-/// Put controlling tty in raw mode (with RAII restore), install SIGWINCH
-/// self-pipe, and pump framed stdin/stdout/resize over `stream` until EOF.
-pub fn run_tty_attach_loop(stream: &mut UnixStream) -> io::Result<()> {
-    let _raw = TermiosGuard::enter_raw(libc::STDIN_FILENO);
-    let sigwinch = SigwinchPipe::install()?;
+/// Pump framed stdin/stdout/resize over `stream` until EOF or SIGTERM/SIGHUP/SIGINT.
+pub fn run_tty_attach_loop(stream: &mut UnixStream, signals: &SignalPipe) -> io::Result<()> {
     let sock_fd = stream.as_raw_fd();
+    let cancel = AtomicBool::new(false);
     let mut in_buf = vec![0u8; PTY_BRIDGE_MAX_CHUNK];
     let mut frame_buf = Vec::with_capacity(4096);
     let mut stdout = io::stdout();
@@ -364,12 +554,12 @@ pub fn run_tty_attach_loop(stream: &mut UnixStream) -> io::Result<()> {
                 revents: 0,
             },
             libc::pollfd {
-                fd: sigwinch.read_fd,
+                fd: signals.read_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        // SAFETY: three live FDs; -1 blocks until any event or signal.
+        // SAFETY: three live FDs; -1 blocks until any I/O event or signal pipe wakeup.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -378,17 +568,20 @@ pub fn run_tty_attach_loop(stream: &mut UnixStream) -> io::Result<()> {
             break;
         }
         if fds[2].revents & libc::POLLIN != 0 {
-            let mut drain = [0u8; 64];
-            // SAFETY: nonblocking drain of self-pipe.
-            while unsafe { libc::read(sigwinch.read_fd, drain.as_mut_ptr().cast(), drain.len()) }
-                > 0
-            {}
-            let (cols, rows) = current_stdin_winsize();
-            let mut payload = [0u8; 4];
-            payload[0..2].copy_from_slice(&cols.to_be_bytes());
-            payload[2..4].copy_from_slice(&rows.to_be_bytes());
-            if write_frame(stream, PTY_BRIDGE_TAG_RESIZE, &payload).is_err() {
+            let (resize, terminate) = signals.drain();
+            if terminate {
+                let _ = write_frame_cancellable(stream, PTY_BRIDGE_TAG_EOF, &[], &cancel);
                 break;
+            }
+            if resize && let Ok((cols, rows)) = require_tty_winsize(libc::STDIN_FILENO) {
+                let mut payload = [0u8; 4];
+                payload[0..2].copy_from_slice(&cols.to_be_bytes());
+                payload[2..4].copy_from_slice(&rows.to_be_bytes());
+                if write_frame_cancellable(stream, PTY_BRIDGE_TAG_RESIZE, &payload, &cancel)
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
@@ -399,15 +592,17 @@ pub fn run_tty_attach_loop(stream: &mut UnixStream) -> io::Result<()> {
                 if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                let _ = write_frame(stream, PTY_BRIDGE_TAG_EOF, &[]);
+                let _ = write_frame_cancellable(stream, PTY_BRIDGE_TAG_EOF, &[], &cancel);
                 break;
             }
-            if write_frame(stream, PTY_BRIDGE_TAG_DATA, &in_buf[..n as usize]).is_err() {
+            if write_frame_cancellable(stream, PTY_BRIDGE_TAG_DATA, &in_buf[..n as usize], &cancel)
+                .is_err()
+            {
                 break;
             }
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match read_frame(stream, &mut frame_buf) {
+            match read_frame_cancellable(stream, &mut frame_buf, &cancel) {
                 Ok(Some(PTY_BRIDGE_TAG_DATA)) => {
                     if !frame_buf.is_empty()
                         && (stdout.write_all(&frame_buf).is_err() || stdout.flush().is_err())
@@ -421,4 +616,51 @@ pub fn run_tty_attach_loop(stream: &mut UnixStream) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_terminal_and_sigterm_pipe_restore_original_termios() -> io::Result<()> {
+        let pair = open_pty_pair()?;
+        let slave_fd = pair.slave.as_raw_fd();
+        set_winsize(pair.master.as_raw_fd(), 100, 30)?;
+        assert_eq!(require_tty_winsize(slave_fd)?, (100, 30));
+
+        // SAFETY: termios is POD; tcgetattr initializes it on the live PTY slave fd.
+        let mut before: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: slave_fd is an open PTY slave owned by `pair`.
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
+
+        {
+            let _raw = RawTerminal::enter(slave_fd)?;
+            let signals = SignalPipe::install()?;
+            // SAFETY: deliver SIGTERM to our own process; handler writes 'T' to self-pipe.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            assert!(poll_readable(signals.read_fd(), 1000)?);
+            let (resize, terminate) = signals.drain();
+            assert!(!resize);
+            assert!(terminate);
+        }
+
+        // SAFETY: termios is POD; tcgetattr initializes it on the live PTY slave fd.
+        let mut after: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: slave_fd is an open PTY slave owned by `pair`.
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut after) }, 0);
+        assert_eq!(before.c_lflag, after.c_lflag);
+        assert_eq!(before.c_iflag, after.c_iflag);
+        assert_eq!(before.c_oflag, after.c_oflag);
+        assert_eq!(before.c_cflag, after.c_cflag);
+        Ok(())
+    }
+
+    #[test]
+    fn non_tty_fd_is_refused_for_raw_mode_and_winsize() -> io::Result<()> {
+        let (a, _b) = UnixStream::pair()?;
+        assert!(RawTerminal::enter(a.as_raw_fd()).is_err());
+        assert!(require_tty_winsize(a.as_raw_fd()).is_err());
+        Ok(())
+    }
 }

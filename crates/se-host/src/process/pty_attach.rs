@@ -1,7 +1,7 @@
 //! Hidden internal PTY bridge viewer (`se __pty-attach <dir>`).
 //!
-//! 100% safe Rust — delegates raw-mode termios and SIGWINCH handling to
-//! `se_proc::pty_bridge` (`se-native-proc`).
+//! 100% safe Rust — delegates raw-mode termios, real-TTY winsize verification,
+//! and SIGTERM/SIGHUP/SIGINT/SIGWINCH signal handling to `se_proc::pty_bridge`.
 #![cfg(unix)]
 
 use super::pty_bridge::{PTY_BRIDGE_HANDSHAKE_LEN, PTY_BRIDGE_SOCK_FILE, PTY_BRIDGE_TOKEN_FILE};
@@ -19,11 +19,21 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .ok_or_else(|| SeError::invalid("__pty-attach", "bridge directory path"))?;
     let dir_path = Path::new(dir);
     let token = read_token(dir_path)?;
+
+    // Verify real TTY + nonzero winsize and enter raw mode BEFORE connecting
+    // and sending the readiness handshake so non-TTY/broken terminals never
+    // report false readiness.
+    let (cols, rows) = se_proc::pty_bridge::require_tty_winsize(0)
+        .map_err(|e| se_core::scope::unreadable("PTY attach TTY", &e.to_string()))?;
+    let _raw = se_proc::pty_bridge::RawTerminal::enter(0)
+        .map_err(|e| se_core::scope::unreadable("PTY attach raw mode", &e.to_string()))?;
+    let signals = se_proc::pty_bridge::SignalPipe::install()
+        .map_err(|e| se_core::scope::unreadable("PTY attach signals", &e.to_string()))?;
+
     let sock_path = dir_path.join(PTY_BRIDGE_SOCK_FILE);
     let mut stream = UnixStream::connect(&sock_path)
         .map_err(|e| se_core::scope::unreadable("PTY bridge socket", &e.to_string()))?;
 
-    let (cols, rows) = se_proc::pty_bridge::current_stdin_winsize();
     let mut hs = [0u8; PTY_BRIDGE_HANDSHAKE_LEN];
     hs[..32].copy_from_slice(&token);
     hs[32..34].copy_from_slice(&cols.to_be_bytes());
@@ -32,7 +42,7 @@ pub fn run(args: &[OsString]) -> Result<i32> {
         .write_all(&hs)
         .map_err(|e| se_core::scope::unreadable("PTY bridge handshake", &e.to_string()))?;
 
-    se_proc::pty_bridge::run_tty_attach_loop(&mut stream)
+    se_proc::pty_bridge::run_tty_attach_loop(&mut stream, &signals)
         .map_err(|e| se_core::scope::unreadable("PTY attach loop", &e.to_string()))?;
     Ok(0)
 }

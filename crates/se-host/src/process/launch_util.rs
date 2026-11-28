@@ -179,7 +179,7 @@ pub(super) fn route_temporary_files(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn resolve_command(command: &str) -> Result<PathBuf> {
     let found = find_command(command, |path| {
         se_provider_image::native_executable(path, None)
@@ -342,58 +342,6 @@ pub(super) fn view_at_launch(
             Ok(None)
         }
         Err(cause) => Err(error("provider process birth", cause)),
-    }
-}
-
-/// Whether the provider's invoked path must be kept as an alias: a script,
-/// or a link whose resolved image does not qualify on its own.
-#[cfg(unix)]
-impl LaunchCoordinator {
-    pub(super) async fn alias_parent(
-        &self,
-        harness: &dyn crate::Harness,
-        executable: &std::path::Path,
-        deadline: &crate::client::lease::Deadline,
-    ) -> Result<bool> {
-        let selected = executable.to_path_buf();
-        let (image, script) = self
-            .on_pool(deadline, move || {
-                let image = se_proc::canonicalize_path(&selected)
-                    .map_err(|e| error("provider alias image", e))?;
-                let script = script_launcher(&selected)?;
-                Ok((image, script))
-            })
-            .await?;
-        if script {
-            // A successful version probe does not make a script's image
-            // stable: its shebang interpreter can exec another runtime.
-            return Ok(true);
-        }
-        if image == executable {
-            return Ok(false);
-        }
-        // A plain native-provider symlink qualifies through its image
-        // too. Multicall dispatch still needs its invoked path.
-        let probe = crate::ProbeRequest {
-            kind: harness.kind(),
-            command: image,
-        };
-        match harness
-            .probe(probe, call(self.store.generation, deadline)?)
-            .await
-        {
-            Ok(_) => Ok(false),
-            Err(e)
-                if matches!(
-                    e.body.detail(),
-                    se_types::Detail::ProviderIncompatible(_)
-                        | se_types::Detail::UsageInvalidValue(_)
-                ) =>
-            {
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
     }
 }
 
