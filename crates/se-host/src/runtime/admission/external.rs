@@ -98,6 +98,13 @@ impl AdmissionContext {
                 "the same native OS account as the host",
             ));
         }
+        #[cfg(target_os = "macos")]
+        if peer.native().image_sha256() != self.image_sha256 {
+            return Err(SeError::invalid(
+                "external seat bridge",
+                "the installed StateEngine executable (mapped-image pinning for non-`se` external harnesses is supported on Linux and Windows; macOS does not yet prove a mapped image backing)",
+            ));
+        }
         let project = match &claim.project {
             Some(project) => project.clone(),
             None => {
@@ -723,12 +730,46 @@ impl ExternalPeerIdentity {
     }
 }
 
+/// Format the observed native executable path losslessly without silently
+/// dropping non-UTF-8 paths or collapsing distinct byte/code-unit sequences.
 fn peer_executable_display(peer: &PeerProof) -> Option<String> {
-    peer.native()
-        .image()
-        .to_local()
-        .ok()
-        .map(|path| path.to_string_lossy().into_owned())
+    Some(match peer.native().image().encoded() {
+        se_types::PathEncoding::UnixBytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(_) => {
+                let mut out = String::from("unix-bytes:");
+                for &b in bytes {
+                    if b.is_ascii_graphic() && b != b'\\' {
+                        out.push(char::from(b));
+                    } else {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "\\x{b:02x}");
+                    }
+                }
+                out
+            }
+        },
+        se_types::PathEncoding::WindowsUtf16(units) => match String::from_utf16(units) {
+            Ok(text) => text,
+            Err(_) => {
+                let mut out = String::from("windows-utf16:");
+                for decoded in char::decode_utf16(units.iter().copied()) {
+                    match decoded {
+                        Ok(c) if !c.is_control() && c != '\\' => out.push(c),
+                        Ok(c) => {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+                        }
+                        Err(err) => {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, "\\u{{{:04x}}}", err.unpaired_surrogate());
+                        }
+                    }
+                }
+                out
+            }
+        },
+    })
 }
 
 fn check_bound_project(admission: &Admission, requested: Option<&ProjectId>) -> Result<()> {

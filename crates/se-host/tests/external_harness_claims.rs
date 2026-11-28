@@ -177,10 +177,17 @@ fn copy_distinct_test_binary(dir: &Path) -> Result<PathBuf, Box<dyn std::error::
     Ok(dst)
 }
 
+fn write_atomic(path: &Path, bytes: &[u8]) -> Check {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 fn write_helper_endpoint(host: &LiveHost, state_dir: &Path) -> Check {
-    std::fs::write(
-        state_dir.join("helper-endpoint.json"),
-        serde_json::to_vec(&serde_json::json!({
+    write_atomic(
+        &state_dir.join("helper-endpoint.json"),
+        &serde_json::to_vec(&serde_json::json!({
             "project_id": host.home.project,
             "agent_id": host.external_agent,
             "state_dir": state_dir,
@@ -193,8 +200,7 @@ fn write_helper_endpoint(host: &LiveHost, state_dir: &Path) -> Check {
             "package_version": host.endpoint.package_version,
             "image_sha256": host.endpoint.image_sha256,
         }))?,
-    )?;
-    Ok(())
+    )
 }
 
 fn wait_for_pending_claim(
@@ -291,17 +297,31 @@ fn non_se_external_harness_claims_pins_sha256_and_runs_allowlist() -> Check {
     assert!(list_after.active_leases[0].peer_executable.is_some());
 
     let leaked_cap = wait_for_leaked_cap(&state_dir.join("leaked-cap.txt"), &mut child)?;
-    let stolen = BlockingIpcClient::connect_authenticated(
+    let Err(stolen_err) = BlockingIpcClient::connect_authenticated(
         &host.endpoint,
         ClientCredential::ExternalSession(Secret::new(leaked_cap.trim().as_bytes().to_vec())?),
         reply_limit()?,
         &client_opts(host.endpoint.generation),
+    ) else {
+        return Err(
+            "a different binary presenting a leaked ExternalSession capability must be refused"
+                .into(),
+        );
+    };
+    assert!(
+        matches!(
+            stolen_err.body.detail(),
+            se_types::Detail::CapabilityInvalid(_)
+        ),
+        "expected CapabilityInvalid refusal, got: {stolen_err}"
     );
     assert!(
-        stolen.is_err(),
-        "a different binary presenting a leaked ExternalSession capability must be refused"
+        stolen_err
+            .to_string()
+            .contains("does not match the binary approved"),
+        "expected image mismatch diagnostic, got: {stolen_err}"
     );
-    std::fs::write(state_dir.join("host-check-done.txt"), b"ok")?;
+    write_atomic(&state_dir.join("host-check-done.txt"), b"ok")?;
 
     let output = child.wait_with_output()?;
     host.stop.request();
@@ -526,8 +546,8 @@ fn run_distinct_binary_helper(state_dir: PathBuf) -> Check {
     )?;
     exercise_external_seat_session(&endpoint, &project_id, &approved.capability)?;
 
-    std::fs::write(
-        state_dir.join("leaked-cap.txt"),
+    write_atomic(
+        &state_dir.join("leaked-cap.txt"),
         approved.capability.as_bytes(),
     )?;
     for _ in 0..100 {

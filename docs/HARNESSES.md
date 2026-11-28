@@ -257,8 +257,10 @@ IPC v1) is driven by your own runner, so StateEngine cannot see its turns.
 
 ### Native external harness binaries
 
-A standalone harness binary does not need Owner credentials or a child
-`se mcp` process to bind an `--external` seat:
+On Linux and Windows, a standalone harness binary does not need Owner
+credentials or a child `se mcp` process to bind an `--external` seat (macOS
+currently requires the installed `se` binary because mapped-image proof is not
+yet available there):
 
 1. Connect to the local host over IPC v1 with `external_claim`
    (`ExternalClaimBootstrap`) from the same OS user account as the host, then
@@ -271,9 +273,11 @@ A standalone harness binary does not need Owner credentials or a child
    (keep that witness connection open for the lifetime of the seat).
 4. Present `external_session` on subsequent IPC connections for the external
    seat allowlist (including `session.publish_turn`), `mail_wait`,
-   `session_activity`, and `events.subscribe`. Every admission checks both the
-   native OS principal and `peer_image_sha256`, so a leaked capability
-   presented by any other binary is refused.
+   `session_activity`, and `events.subscribe`. Every connection handshake
+   verifies both the native OS principal and the peer's live mapped
+   `peer_image_sha256` (retained for that connection's lifetime and re-verified
+   on every new connection), so a leaked capability presented by any other
+   binary is refused.
 
 See [docs/IPC.md](IPC.md) for the exact wire frames.
 

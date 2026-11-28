@@ -568,13 +568,28 @@ fn render_external_output(
     Ok(())
 }
 
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn write_peer_binary(
     stdout: &mut impl Write,
     indent: &str,
     executable: Option<&str>,
     image_sha256: &str,
 ) -> io::Result<()> {
-    match (executable, !image_sha256.is_empty()) {
+    let safe_path = executable.map(sanitize_terminal_text);
+    match (safe_path.as_deref(), !image_sha256.is_empty()) {
         (Some(path), true) => writeln!(stdout, "{indent}binary: {path} (sha256: {image_sha256})"),
         (None, true) => writeln!(stdout, "{indent}sha256: {image_sha256}"),
         (Some(path), false) => writeln!(stdout, "{indent}binary: {path}"),
