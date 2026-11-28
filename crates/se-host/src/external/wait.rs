@@ -121,7 +121,12 @@ pub(crate) async fn wait_seat_mail(
     let deadline =
         crate::runtime::serve::options(Duration::from_millis(bounded_ms.saturating_add(5_000)))?;
     let until = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
-    // Register before the deciding read so no commit can fall between them.
+    let after = after.as_ref();
+    // Check the seat and cursor before this wait can replace a live one, then
+    // register before the deciding read so no commit can fall between them.
+    let first = read_seat_inbox(router, &project, &agent, after, &deadline)
+        .await?
+        .ids;
     let wait = router
         .execution
         .mail_waits
@@ -129,8 +134,6 @@ pub(crate) async fn wait_seat_mail(
             project: project.clone(),
             agent: agent.clone(),
         })?;
-    let after = after.as_ref();
-    let mut first = None;
     loop {
         if wait.signal.cancelled.load(Ordering::Acquire) {
             return Err(SeError::invalid(
@@ -139,8 +142,7 @@ pub(crate) async fn wait_seat_mail(
             ));
         }
         let inbox = read_seat_inbox(router, &project, &agent, after, &deadline).await?;
-        let first = first.get_or_insert_with(|| inbox.ids.clone());
-        let fresh = inbox.sent_after || newly_pending(&inbox.ids, first);
+        let fresh = inbox.sent_after || newly_pending(&inbox.ids, &first);
         let has_ids = !inbox.ids.is_empty();
         let timed_out = tokio::time::Instant::now() >= until;
         if timed_out || activity::untracked(has_ids, fresh) == activity::Gate::Return {

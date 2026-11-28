@@ -108,27 +108,15 @@ impl crate::mail::MailSnapshot for SqliteSnapshot {
         recipient: AgentId,
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>> {
-        if !matches!((&self.scope.admission.actor, &self.scope.visibility),
-            (Actor::Agent(actor), Visibility::SelfOnly(visible)) if *actor == recipient && *visible == recipient)
-        {
-            return Err(fail(
-                StoreErrorCode::ScopeMismatch,
-                "pending mail requires the verified recipient scope",
-            ));
-        }
-        self.read_messages_with_delivery(
-            MessageQuery {
-                recipient: Some(Actor::Agent(recipient)),
-                sender: None,
-                kind: None,
-                unread_only: true,
-                full_body: false,
-                direction: MailDirection::OldestFirst,
-            },
-            budget,
-            true,
-            false,
-        )
+        self.pending_mail(recipient, budget, MailDirection::OldestFirst)
+    }
+
+    fn mail_pending_newest(
+        &mut self,
+        recipient: AgentId,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<MessageRecord>> {
+        self.pending_mail(recipient, budget, MailDirection::NewestFirst)
     }
 
     fn mail_unread(
@@ -384,5 +372,36 @@ impl crate::mail::MailSnapshot for SqliteSnapshot {
         self.list_heads("effects INDEXED BY effects_principal_pending","requested_seq",
             "project_id=? AND principal_id=? AND state IN ('pending','offered') AND EXISTS(SELECT 1 FROM aux_data a WHERE a.event_seq=effects.requested_seq AND json_type(a.facts,'$.intent.mail_notice')='object')",
             vec![rusqlite::types::Value::Blob(p),rusqlite::types::Value::Blob(a)],budget)
+    }
+}
+
+impl SqliteSnapshot {
+    fn pending_mail(
+        &mut self,
+        recipient: AgentId,
+        budget: ReadBudget,
+        direction: MailDirection,
+    ) -> StoreResult<Page<MessageRecord>> {
+        if !matches!((&self.scope.admission.actor, &self.scope.visibility),
+            (Actor::Agent(actor), Visibility::SelfOnly(visible)) if *actor == recipient && *visible == recipient)
+        {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "pending mail requires the verified recipient scope",
+            ));
+        }
+        self.read_messages_with_delivery(
+            MessageQuery {
+                recipient: Some(Actor::Agent(recipient)),
+                sender: None,
+                kind: None,
+                unread_only: true,
+                full_body: false,
+                direction,
+            },
+            budget,
+            true,
+            false,
+        )
     }
 }
