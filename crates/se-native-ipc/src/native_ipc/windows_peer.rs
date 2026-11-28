@@ -244,11 +244,8 @@ mod tests {
             nt_denied.source.raw_os_error(),
             Some(0xC000_0022_u32 as i32)
         );
-        assert!(
-            nt_denied
-                .to_string()
-                .contains("different Windows accounts, privilege levels, or sessions")
-        );
+        let nt_text = nt_denied.to_string();
+        assert!(nt_text.contains("different Windows accounts, privilege levels, or sessions"));
 
         let generic = classify_peer_access_denied(error(
             "pin IPC peer process",
