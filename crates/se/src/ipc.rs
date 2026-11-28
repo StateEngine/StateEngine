@@ -94,6 +94,23 @@ pub(crate) fn exchange_output(
     call: IpcEnvelope,
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
+    exchange_output_bounded(endpoint, credential, call, options, false)
+}
+pub(crate) fn exchange_long_poll_output(
+    endpoint: &EndpointRecord,
+    credential: ClientCredential,
+    call: IpcEnvelope,
+    options: &ClientOptions,
+) -> Result<OperationOutput> {
+    exchange_output_bounded(endpoint, credential, call, options, true)
+}
+fn exchange_output_bounded(
+    endpoint: &EndpointRecord,
+    credential: ClientCredential,
+    call: IpcEnvelope,
+    options: &ClientOptions,
+    long_poll: bool,
+) -> Result<OperationOutput> {
     let keyed = match &call.request {
         IpcRequest::Operation(op) => op.key.as_ref().map(|k| (op.name.clone(), k.clone())),
         IpcRequest::Hook(_)
@@ -114,9 +131,14 @@ pub(crate) fn exchange_output(
     )?;
     // Authentication and exchange consume one caller budget after any separate
     // runtime bootstrap. A new connection never renews that request budget.
+    let cap = if long_poll {
+        se_host::client::lease::LONG_POLL_TIMEOUT
+    } else {
+        se_host::client::lease::CALL_TIMEOUT
+    };
     let remaining = options
         .timeout
-        .min(se_host::client::lease::CALL_TIMEOUT)
+        .min(cap)
         .checked_sub(started.elapsed())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| {
@@ -131,17 +153,20 @@ pub(crate) fn exchange_output(
         cancelled: options.cancelled.clone(),
     };
     let mut progress = ExchangeProgress::NotSent;
-    let output = connection
-        .exchange_with_progress(call, &exchange_options, &mut progress)
-        .map_err(|error| {
-            if progress == ExchangeProgress::SendAttempted {
-                uncertain(keyed.as_ref(), error)
-            } else {
-                // Definitely unsent and authoritative error replies keep their
-                // original classes, including confirmed-but-unreadable commits.
-                error
-            }
-        })?;
+    let reply = if long_poll {
+        connection.exchange_long_poll_with_progress(call, &exchange_options, &mut progress)
+    } else {
+        connection.exchange_with_progress(call, &exchange_options, &mut progress)
+    };
+    let output = reply.map_err(|error| {
+        if progress == ExchangeProgress::SendAttempted {
+            uncertain(keyed.as_ref(), error)
+        } else {
+            // Definitely unsent and authoritative error replies keep their
+            // original classes, including confirmed-but-unreadable commits.
+            error
+        }
+    })?;
     Ok(output)
 }
 
