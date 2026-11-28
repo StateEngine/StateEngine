@@ -88,13 +88,19 @@ fn exchange(
     let output = exchange_output(endpoint, credential, call, options)?;
     decode(output, expected).map_err(|error| uncertain(keyed.as_ref(), error))
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ExchangeBudget {
+    Call,
+    LongPoll,
+}
+
 pub(crate) fn exchange_output(
     endpoint: &EndpointRecord,
     credential: ClientCredential,
     call: IpcEnvelope,
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
-    exchange_output_bounded(endpoint, credential, call, options, false)
+    exchange_output_bounded(endpoint, credential, call, options, ExchangeBudget::Call)
 }
 pub(crate) fn exchange_long_poll_output(
     endpoint: &EndpointRecord,
@@ -102,14 +108,20 @@ pub(crate) fn exchange_long_poll_output(
     call: IpcEnvelope,
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
-    exchange_output_bounded(endpoint, credential, call, options, true)
+    exchange_output_bounded(
+        endpoint,
+        credential,
+        call,
+        options,
+        ExchangeBudget::LongPoll,
+    )
 }
 fn exchange_output_bounded(
     endpoint: &EndpointRecord,
     credential: ClientCredential,
     call: IpcEnvelope,
     options: &ClientOptions,
-    long_poll: bool,
+    budget: ExchangeBudget,
 ) -> Result<OperationOutput> {
     let keyed = match &call.request {
         IpcRequest::Operation(op) => op.key.as_ref().map(|k| (op.name.clone(), k.clone())),
@@ -131,10 +143,9 @@ fn exchange_output_bounded(
     )?;
     // Authentication and exchange consume one caller budget after any separate
     // runtime bootstrap. A new connection never renews that request budget.
-    let cap = if long_poll {
-        se_host::client::lease::LONG_POLL_TIMEOUT
-    } else {
-        se_host::client::lease::CALL_TIMEOUT
+    let cap = match budget {
+        ExchangeBudget::LongPoll => se_host::client::lease::LONG_POLL_TIMEOUT,
+        ExchangeBudget::Call => se_host::client::lease::CALL_TIMEOUT,
     };
     let remaining = options
         .timeout
@@ -153,10 +164,13 @@ fn exchange_output_bounded(
         cancelled: options.cancelled.clone(),
     };
     let mut progress = ExchangeProgress::NotSent;
-    let reply = if long_poll {
-        connection.exchange_long_poll_with_progress(call, &exchange_options, &mut progress)
-    } else {
-        connection.exchange_with_progress(call, &exchange_options, &mut progress)
+    let reply = match budget {
+        ExchangeBudget::LongPoll => {
+            connection.exchange_long_poll_with_progress(call, &exchange_options, &mut progress)
+        }
+        ExchangeBudget::Call => {
+            connection.exchange_with_progress(call, &exchange_options, &mut progress)
+        }
     };
     let output = reply.map_err(|error| {
         if progress == ExchangeProgress::SendAttempted {
