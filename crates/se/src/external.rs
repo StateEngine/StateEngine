@@ -568,17 +568,32 @@ fn render_external_output(
     Ok(())
 }
 
-fn sanitize_terminal_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+fn is_terminal_unsafe_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn quote_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
     for ch in raw.chars() {
-        if ch.is_control() {
-            for esc in ch.escape_default() {
-                out.push(esc);
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if is_terminal_unsafe_char(c) => {
+                if c.is_control() {
+                    out.extend(c.escape_default());
+                } else {
+                    out.extend(c.escape_unicode());
+                }
             }
-        } else {
-            out.push(ch);
+            c => out.push(c),
         }
     }
+    out.push('"');
     out
 }
 
@@ -588,11 +603,31 @@ fn write_peer_binary(
     executable: Option<&str>,
     image_sha256: &str,
 ) -> io::Result<()> {
-    let safe_path = executable.map(sanitize_terminal_text);
+    let safe_path = executable.map(quote_terminal_text);
     match (safe_path.as_deref(), !image_sha256.is_empty()) {
         (Some(path), true) => writeln!(stdout, "{indent}binary: {path} (sha256: {image_sha256})"),
         (None, true) => writeln!(stdout, "{indent}sha256: {image_sha256}"),
         (Some(path), false) => writeln!(stdout, "{indent}binary: {path}"),
         (None, false) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_terminal_text;
+
+    #[test]
+    fn quote_terminal_text_escapes_controls_bidi_and_prevents_collisions() {
+        let with_newline = quote_terminal_text("/tmp/a\nb");
+        let with_literal_backslash_n = quote_terminal_text(r"/tmp/a\nb");
+        assert_ne!(with_newline, with_literal_backslash_n);
+        assert_eq!(with_newline, r#""/tmp/a\nb""#);
+        assert_eq!(with_literal_backslash_n, r#""/tmp/a\\nb""#);
+
+        let bidi = quote_terminal_text("/tmp/\u{202E}fake\x1b[31m\"x");
+        assert!(!bidi.contains('\u{202E}'));
+        assert!(!bidi.contains('\x1b'));
+        assert!(bidi.contains(r"\u{202e}"));
+        assert!(bidi.contains(r#"\""#));
     }
 }

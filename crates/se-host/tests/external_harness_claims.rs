@@ -2,20 +2,27 @@
 #[path = "support/wave2_host_fixture.rs"]
 mod host;
 use host::{fixture::*, *};
+#[cfg(any(target_os = "linux", windows))]
+use se_host::client::BlockingConnection;
+#[cfg(any(target_os = "linux", windows))]
+use se_host::client::presence::OwnerPresence;
+#[cfg(any(target_os = "linux", windows))]
+use se_host::external::{
+    ActivityState, ExternalApproveOutput, ExternalClaimApproved, ExternalClaimOpenOutput,
+    ExternalListOutput, ExternalMailWaitOutput, ExternalRequest, ExternalSessionActivityOutput,
+    PendingClaimView,
+};
 use se_host::{
     client::{
-        BlockingConnection, BlockingIpcClient, ClientOptions, lease::ClientCredential,
-        presence::OwnerPresence, wire::DEFAULT_REPLY_BYTES,
+        BlockingIpcClient, ClientOptions, lease::ClientCredential, wire::DEFAULT_REPLY_BYTES,
     },
-    external::{
-        ActivityState, ExternalApproveOutput, ExternalClaimApproved, ExternalClaimBootstrap,
-        ExternalClaimOpenOutput, ExternalListOutput, ExternalMailWaitOutput, ExternalRequest,
-        ExternalSessionActivityOutput, PendingClaimView,
-    },
+    external::ExternalClaimBootstrap,
     *,
 };
 use se_store::*;
-use se_types::{AgentId, IdempotencyKey, NativePath, ProjectId, Secret};
+use se_types::{AgentId, NativePath, ProjectId};
+#[cfg(any(target_os = "linux", windows))]
+use se_types::{IdempotencyKey, Secret};
 use sha2::{Digest, Sha256};
 use std::{
     num::NonZeroU32,
@@ -117,6 +124,7 @@ fn spawn_live_host() -> Result<LiveHost, Box<dyn std::error::Error>> {
     })
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn owner_presence() -> Result<OwnerPresence, Box<dyn std::error::Error>> {
     let peer = se_proc::native_ipc::observe_ipc_self()?;
     let owner = match peer.principal() {
@@ -133,6 +141,7 @@ fn owner_presence() -> Result<OwnerPresence, Box<dyn std::error::Error>> {
     }))?)
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn owner_external(
     endpoint: &EndpointRecord,
     req: ExternalRequest,
@@ -203,6 +212,7 @@ fn write_helper_endpoint(host: &LiveHost, state_dir: &Path) -> Check {
     )
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn wait_for_pending_claim(
     endpoint: &EndpointRecord,
     project: &ProjectId,
@@ -223,6 +233,7 @@ fn wait_for_pending_claim(
     Err("helper did not open a pending external claim".into())
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn wait_for_leaked_cap(
     cap_path: &Path,
     child: &mut std::process::Child,
@@ -244,6 +255,7 @@ fn wait_for_leaked_cap(
     Err("timed out waiting for helper capability file".into())
 }
 
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn non_se_external_harness_claims_pins_sha256_and_runs_allowlist() -> Check {
     if let Ok(state_dir) = std::env::var("SE_TEST_HARNESS_HELPER_STATE_DIR") {
@@ -374,6 +386,7 @@ fn load_helper_endpoint(
     Ok((project_id, agent_id, endpoint))
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn seat_exchange(
     seat: &mut BlockingConnection,
     generation: se_types::Generation,
@@ -394,6 +407,7 @@ fn seat_exchange(
     )?)
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn exercise_external_seat_session(
     endpoint: &EndpointRecord,
     project_id: &ProjectId,
@@ -487,6 +501,7 @@ fn exercise_external_seat_session(
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn run_distinct_binary_helper(state_dir: PathBuf) -> Check {
     let (project_id, agent_id, endpoint) = load_helper_endpoint(&state_dir)?;
     let generation = endpoint.generation;
@@ -557,5 +572,59 @@ fn run_distinct_binary_helper(state_dir: PathBuf) -> Check {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(witness);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_distinct_binary_external_claim_is_refused() -> Check {
+    if let Ok(state_dir) = std::env::var("SE_TEST_HARNESS_HELPER_STATE_DIR") {
+        let state_dir = PathBuf::from(state_dir);
+        let (project_id, agent_id, endpoint) = load_helper_endpoint(&state_dir)?;
+        let bootstrap = ExternalClaimBootstrap {
+            project: Some(project_id),
+            cwd: NativePath::from_local(state_dir)?,
+            agent: agent_id.as_str().to_owned(),
+            connection_nonce: se_host::client::auth::fresh_nonce()?,
+        };
+        let Err(err) = BlockingIpcClient::connect_authenticated(
+            &endpoint,
+            ClientCredential::ExternalClaim(Box::new(bootstrap)),
+            reply_limit()?,
+            &client_opts(endpoint.generation),
+        ) else {
+            return Err("macOS must refuse non-se distinct-binary external claims".into());
+        };
+        assert!(
+            err.to_string().contains("macOS"),
+            "expected explicit macOS mapped-image refusal, got: {err}"
+        );
+        return Ok(());
+    }
+
+    let host = spawn_live_host()?;
+    let state_dir = host.home.options.state_directory.clone();
+    let helper_bin = copy_distinct_test_binary(&state_dir)?;
+    let helper_sha = se_types::hex_lower(&Sha256::digest(std::fs::read(&helper_bin)?));
+    let host_sha = se_types::hex_lower(host.endpoint.image_sha256.as_bytes());
+    assert_ne!(helper_sha, host_sha, "helper binary must differ from host");
+    write_helper_endpoint(&host, &state_dir)?;
+
+    let output = std::process::Command::new(&helper_bin)
+        .arg("--exact")
+        .arg("macos_distinct_binary_external_claim_is_refused")
+        .arg("--nocapture")
+        .env("SE_TEST_HARNESS_HELPER_STATE_DIR", &state_dir)
+        .output()?;
+    host.stop.request();
+    let exit = host.rt.block_on(host.task)?;
+    let mut report = host.rt.block_on(exit.finish(&bound()?));
+    let _ = host.rt.block_on(report.runtime.drain_storage(&bound()?));
+    assert!(
+        output.status.success(),
+        "macOS refusal helper failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }

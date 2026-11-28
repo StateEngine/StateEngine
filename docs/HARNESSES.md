@@ -257,10 +257,12 @@ IPC v1) is driven by your own runner, so StateEngine cannot see its turns.
 
 ### Native external harness binaries
 
-On Linux and Windows, a standalone harness binary does not need Owner
-credentials or a child `se mcp` process to bind an `--external` seat (macOS
-currently requires the installed `se` binary because mapped-image proof is not
-yet available there):
+On Linux (`/proc/<pid>/exe`) and Windows (`PROCESS_IMAGE_FILE_MAPPING`), a
+standalone harness binary does not need Owner credentials or a child `se mcp`
+process to bind an `--external` seat. On macOS, peer hashing still uses the
+legacy pathname-based matching-digest check rather than a mapped-image proof,
+so non-`se` external claims are refused and external seats use the installed
+`se` binary:
 
 1. Connect to the local host over IPC v1 with `external_claim`
    (`ExternalClaimBootstrap`) from the same OS user account as the host, then
@@ -273,11 +275,12 @@ yet available there):
    (keep that witness connection open for the lifetime of the seat).
 4. Present `external_session` on subsequent IPC connections for the external
    seat allowlist (including `session.publish_turn`), `mail_wait`,
-   `session_activity`, and `events.subscribe`. Every connection handshake
-   verifies both the native OS principal and the peer's live mapped
-   `peer_image_sha256` (retained for that connection's lifetime and re-verified
-   on every new connection), so a leaked capability presented by any other
-   binary is refused.
+   `session_activity`, and `events.subscribe`. Every connection establishment
+   verifies both the native OS principal and `peer_image_sha256` (from the
+   live mapped image on Linux and Windows, or the legacy pathname-based
+   matching-digest check on macOS), reuses that handshake `PeerProof` across
+   the open connection's requests/streams, and re-verifies on every new
+   connection, so a leaked capability presented by any other binary is refused.
 
 See [docs/IPC.md](IPC.md) for the exact wire frames.
 
