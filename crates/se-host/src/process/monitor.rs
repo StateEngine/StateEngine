@@ -129,9 +129,14 @@ impl LaunchCoordinator {
         }
         match result {
             Ok(StopObservation::Complete(witness)) => {
-                self.finish_observed(job, &mut state, *witness, &deadline)
-                    .await;
-                Pass::Done
+                if self
+                    .finish_observed(job, &mut state, *witness, &deadline)
+                    .await
+                {
+                    Pass::Done
+                } else {
+                    Pass::RetrySoon(state.wake.clone())
+                }
             }
             Ok(_) => {
                 match self.maybe_stop_one_shot(&mut state, job, &deadline).await {
@@ -295,13 +300,15 @@ impl LaunchCoordinator {
         state: &mut owned::Work,
         witness: se_proc::StopWitness,
         deadline: &Deadline,
-    ) {
+    ) -> bool {
         state.admission = state.cleanup_admission.clone();
         match self.finish(state, witness, deadline).await {
             Ok(()) => {
-                job.settled.store(true, Ordering::Release);
-                self.activity
-                    .send_modify(|count| *count = count.saturating_sub(1));
+                if !job.settled.swap(true, Ordering::AcqRel) {
+                    self.activity
+                        .send_modify(|count| *count = count.saturating_sub(1));
+                }
+                true
             }
             Err(error) => {
                 if state.native_already_reconciled
@@ -310,6 +317,7 @@ impl LaunchCoordinator {
                     *fault = Some(error.to_string());
                 }
                 state.cleanup_failure = Some(error.body);
+                false
             }
         }
     }

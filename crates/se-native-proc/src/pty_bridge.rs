@@ -212,6 +212,10 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     poll_fd(fd, libc::POLLIN, timeout_ms)
 }
 
+pub fn poll_writable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+    poll_fd(fd, libc::POLLOUT, timeout_ms)
+}
+
 /// Poll two descriptors with independent read/write interest.
 /// Returns `(fd0_in, fd0_out, fd1_in, fd1_out)` where `*_in` includes HUP/ERR.
 pub fn poll_two_events(
@@ -483,9 +487,12 @@ pub fn push_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// Decode all complete frames from `sock_in`, appending DATA payloads to
-/// `tty_out`. Returns `Ok(true)` if an EOF frame was received.
-fn decode_frames(sock_in: &mut Vec<u8>, tty_out: &mut Vec<u8>) -> io::Result<bool> {
+/// Decode all complete framed messages from `sock_in`, invoking `on_frame(tag, payload)`
+/// for each non-EOF frame. Returns `Ok(true)` if `PTY_BRIDGE_TAG_EOF` was received.
+pub fn decode_frames(
+    sock_in: &mut Vec<u8>,
+    mut on_frame: impl FnMut(u8, &[u8]),
+) -> io::Result<bool> {
     let mut consumed = 0;
     let mut saw_eof = false;
     while sock_in.len().saturating_sub(consumed) >= 5 {
@@ -506,17 +513,13 @@ fn decode_frames(sock_in: &mut Vec<u8>, tty_out: &mut Vec<u8>) -> io::Result<boo
         if sock_in.len().saturating_sub(consumed) < total {
             break;
         }
-        match tag {
-            PTY_BRIDGE_TAG_DATA => {
-                tty_out.extend_from_slice(&sock_in[consumed + 5..consumed + total]);
-            }
-            PTY_BRIDGE_TAG_EOF => {
-                saw_eof = true;
-                consumed += total;
-                break;
-            }
-            _ => {}
+        let payload = &sock_in[consumed + 5..consumed + total];
+        if tag == PTY_BRIDGE_TAG_EOF {
+            saw_eof = true;
+            consumed += total;
+            break;
         }
+        on_frame(tag, payload);
         consumed += total;
     }
     if consumed > 0 {
@@ -560,6 +563,11 @@ fn flush_nonblocking_sock(stream: &mut UnixStream, buf: &mut Vec<u8>) -> bool {
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
         ),
     }
+}
+
+fn queue_and_flush_eof(stream: &mut UnixStream, sock_out: &mut Vec<u8>) {
+    push_frame(sock_out, PTY_BRIDGE_TAG_EOF, &[]);
+    let _ = flush_nonblocking_sock(stream, sock_out);
 }
 
 fn build_attach_pollfds(
@@ -638,8 +646,7 @@ fn run_tty_attach_loop_fds(
         if fds[3].revents & libc::POLLIN != 0 {
             let (resize, terminate) = signals.drain();
             if terminate {
-                push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
-                let _ = flush_nonblocking_sock(stream, &mut sock_out);
+                queue_and_flush_eof(stream, &mut sock_out);
                 break;
             }
             if resize && let Ok((cols, rows)) = require_tty_winsize(stdin_fd) {
@@ -662,6 +669,10 @@ fn run_tty_attach_loop_fds(
             break;
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if fds[0].events == 0 {
+                queue_and_flush_eof(stream, &mut sock_out);
+                break;
+            }
             // SAFETY: nonblocking read from stdin into initialized buffer.
             let n = unsafe { libc::read(stdin_fd, in_buf.as_mut_ptr().cast(), in_buf.len()) };
             if n > 0 {
@@ -672,28 +683,35 @@ fn run_tty_attach_loop_fds(
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 )
             {
-                push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
-                let _ = flush_nonblocking_sock(stream, &mut sock_out);
+                queue_and_flush_eof(stream, &mut sock_out);
                 break;
             }
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match stream.read(&mut in_buf) {
-                Ok(0) => remote_eof = true,
-                Ok(n) => {
-                    sock_in.extend_from_slice(&in_buf[..n]);
-                    match decode_frames(&mut sock_in, &mut tty_out) {
-                        Ok(true) => remote_eof = true,
-                        Ok(false) => {}
-                        Err(_) => break,
+            if (fds[1].events & libc::POLLIN) == 0 {
+                remote_eof = true;
+            } else {
+                match stream.read(&mut in_buf) {
+                    Ok(0) => remote_eof = true,
+                    Ok(n) => {
+                        sock_in.extend_from_slice(&in_buf[..n]);
+                        match decode_frames(&mut sock_in, |tag, payload| {
+                            if tag == PTY_BRIDGE_TAG_DATA {
+                                tty_out.extend_from_slice(payload);
+                            }
+                        }) {
+                            Ok(true) => remote_eof = true,
+                            Ok(false) => {}
+                            Err(_) => break,
+                        }
                     }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => break,
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => break,
             }
         }
     }

@@ -148,12 +148,16 @@ fn viewer_disconnect_detected_while_pty_write_is_backpressured()
         );
     });
 
-    // Flood viewer -> PTY frames while the slave never reads, filling the PTY
-    // input queue, then close the viewer socket and assert pump exits promptly.
-    let payload = vec![b'z'; 8192];
-    for _ in 0..8 {
-        write_test_frame(&mut client_stream, PTY_BRIDGE_TAG_DATA, &payload)
-            .map_err(io::Error::other)?;
+    // Flood viewer -> PTY frames beyond HIGH_WATER while the slave never reads,
+    // then close the viewer socket and assert pump detects POLLHUP promptly.
+    client_stream.set_nonblocking(true)?;
+    let payload = vec![b'z'; 16 * 1024];
+    for _ in 0..16 {
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        se_proc::pty_bridge::push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, &payload);
+        if client_stream.write_all(&frame).is_err() {
+            break;
+        }
     }
     drop(client_stream);
 
@@ -162,6 +166,60 @@ fn viewer_disconnect_detected_while_pty_write_is_backpressured()
         disconnected.load(Ordering::Acquire),
         "viewer disconnect must trigger teardown even while PTY writes are backpressured"
     );
+    Ok(())
+}
+
+#[test]
+fn pty_eof_drains_queued_output_and_eof_frame_before_closing()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let pair = open_pty_pair()?;
+    se_proc::pty_bridge::set_nonblocking(pair.master.as_raw_fd())?;
+    let (host_stream, mut client_stream) = UnixStream::pair()?;
+    host_stream.set_nonblocking(true)?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let pump_cancel = Arc::clone(&cancel);
+    let pump_disconnected = Arc::clone(&disconnected);
+    let master = pair.master;
+    let pump = std::thread::spawn(move || {
+        pump_loop(
+            master,
+            host_stream,
+            LauncherGuard(None),
+            &pump_cancel,
+            &pump_disconnected,
+            None,
+        );
+    });
+
+    // Write final output to the slave and close it immediately while the viewer
+    // pauses briefly before draining, verifying queued output + EOF are preserved.
+    let mut slave = pair.slave;
+    let marker = b"final-pty-output-before-eof";
+    slave.write_all(marker)?;
+    slave.write_all(b"\n")?;
+    slave.flush()?;
+    drop(slave);
+
+    std::thread::sleep(Duration::from_millis(40));
+    let mut received = Vec::new();
+    let mut buf = Vec::new();
+    let mut saw_eof = false;
+    while let Some(tag) = read_test_frame(&mut client_stream, &mut buf).map_err(io::Error::other)? {
+        if tag == PTY_BRIDGE_TAG_DATA {
+            received.extend_from_slice(&buf);
+        } else if tag == PTY_BRIDGE_TAG_EOF {
+            saw_eof = true;
+            break;
+        }
+    }
+    pump.join().map_err(|_| "pump thread panicked")?;
+    assert!(
+        received.windows(marker.len()).any(|w| w == marker),
+        "final PTY output was dropped before EOF"
+    );
+    assert!(saw_eof, "PTY_BRIDGE_TAG_EOF frame was not drained");
     Ok(())
 }
 

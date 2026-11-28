@@ -399,51 +399,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn decode_host_frames(
-    sock_in: &mut Vec<u8>,
-    pty_in: &mut Vec<u8>,
-    master_fd: i32,
-) -> std::result::Result<bool, ()> {
-    let mut consumed = 0;
-    let mut saw_eof = false;
-    while sock_in.len().saturating_sub(consumed) >= 5 {
-        let tag = sock_in[consumed];
-        let len = u32::from_be_bytes([
-            sock_in[consumed + 1],
-            sock_in[consumed + 2],
-            sock_in[consumed + 3],
-            sock_in[consumed + 4],
-        ]) as usize;
-        if len > PTY_BRIDGE_MAX_CHUNK {
-            return Err(());
-        }
-        let total = 5 + len;
-        if sock_in.len().saturating_sub(consumed) < total {
-            break;
-        }
-        let payload = &sock_in[consumed + 5..consumed + total];
-        match tag {
-            PTY_BRIDGE_TAG_DATA => pty_in.extend_from_slice(payload),
-            PTY_BRIDGE_TAG_RESIZE if payload.len() == 4 => {
-                let cols = u16::from_be_bytes([payload[0], payload[1]]).max(1);
-                let rows = u16::from_be_bytes([payload[2], payload[3]]).max(1);
-                let _ = se_proc::pty_bridge::set_winsize(master_fd, cols, rows);
-            }
-            PTY_BRIDGE_TAG_EOF => {
-                saw_eof = true;
-                consumed += total;
-                break;
-            }
-            _ => {}
-        }
-        consumed += total;
-    }
-    if consumed > 0 {
-        sock_in.drain(..consumed);
-    }
-    Ok(saw_eof)
-}
-
 fn flush_nonblocking(writer: &mut impl Write, buf: &mut Vec<u8>) -> bool {
     match writer.write(buf) {
         Ok(0) => false,
@@ -458,6 +413,71 @@ fn flush_nonblocking(writer: &mut impl Write, buf: &mut Vec<u8>) -> bool {
     }
 }
 
+/// Drain queued `sock_out` bytes (including final PTY output + EOF frame) under
+/// a bounded deadline before closing the bridge socket.
+fn drain_sock_out_bounded(
+    stream: &mut UnixStream,
+    sock_out: &mut Vec<u8>,
+    cancel: &AtomicBool,
+    timeout: std::time::Duration,
+) -> bool {
+    let stream_fd = stream.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+    while !sock_out.is_empty() && !cancel.load(Ordering::Acquire) {
+        if !flush_nonblocking(stream, sock_out) {
+            return false;
+        }
+        if sock_out.is_empty() {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let wait_ms = rem.as_millis().clamp(1, 50) as i32;
+        if se_proc::pty_bridge::poll_writable(stream_fd, wait_ms).is_err() {
+            return false;
+        }
+    }
+    sock_out.is_empty()
+}
+
+/// Read available viewer socket bytes and decode framed data/resize/EOF.
+/// Returns `false` when the viewer disconnected or sent an invalid/EOF frame.
+fn read_viewer_frames(
+    stream: &mut UnixStream,
+    read_buf: &mut [u8],
+    sock_in: &mut Vec<u8>,
+    pty_in: &mut Vec<u8>,
+    master_fd: i32,
+) -> bool {
+    match stream.read(read_buf) {
+        Ok(0) => false,
+        Ok(n) => {
+            sock_in.extend_from_slice(&read_buf[..n]);
+            let decoded = se_proc::pty_bridge::decode_frames(sock_in, |tag, payload| match tag {
+                PTY_BRIDGE_TAG_DATA => pty_in.extend_from_slice(payload),
+                PTY_BRIDGE_TAG_RESIZE if payload.len() == 4 => {
+                    let cols = u16::from_be_bytes([payload[0], payload[1]]).max(1);
+                    let rows = u16::from_be_bytes([payload[2], payload[3]]).max(1);
+                    let _ = se_proc::pty_bridge::set_winsize(master_fd, cols, rows);
+                }
+                _ => {}
+            });
+            matches!(decoded, Ok(false))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn pump_loop(
     mut master: File,
     mut stream: UnixStream,
@@ -467,6 +487,7 @@ fn pump_loop(
     wake: Option<&Arc<super::events::Wake>>,
 ) {
     const HIGH_WATER: usize = 64 * 1024;
+    const EOF_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
     let master_fd = master.as_raw_fd();
     let stream_fd = stream.as_raw_fd();
     let mut read_buf = vec![0u8; PTY_BRIDGE_MAX_CHUNK];
@@ -477,15 +498,18 @@ fn pump_loop(
 
     while !cancel.load(Ordering::Acquire) {
         launcher.poll_reap();
-        // Always poll `stream_fd` for POLLIN/HUP/ERR even when `pty_in` is
-        // backpressured so viewer close immediately triggers lifecycle teardown.
+        // Gate `stream_fd` POLLIN on `pty_in.len() < HIGH_WATER` to prevent
+        // unbounded host memory growth when the provider stops reading stdin.
+        // POSIX `poll` still delivers POLLHUP/POLLERR when events == 0, so
+        // viewer close is detected immediately even under PTY write stall.
+        let want_sock_in = pty_in.len() < HIGH_WATER;
         let Ok((pty_in_ready, pty_out_ready, sock_in_ready, sock_out_ready)) =
             se_proc::pty_bridge::poll_two_events(
                 master_fd,
                 sock_out.len() < HIGH_WATER,
                 !pty_in.is_empty(),
                 stream_fd,
-                true,
+                want_sock_in,
                 !sock_out.is_empty(),
                 50,
             )
@@ -504,7 +528,12 @@ fn pump_loop(
             match master.read(&mut read_buf) {
                 Ok(0) => {
                     se_proc::pty_bridge::push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
-                    let _ = flush_nonblocking(&mut stream, &mut sock_out);
+                    let _ = drain_sock_out_bounded(
+                        &mut stream,
+                        &mut sock_out,
+                        cancel,
+                        EOF_DRAIN_TIMEOUT,
+                    );
                     break;
                 }
                 Ok(n) => {
@@ -521,37 +550,28 @@ fn pump_loop(
                     ) => {}
                 Err(_) => {
                     se_proc::pty_bridge::push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
-                    let _ = flush_nonblocking(&mut stream, &mut sock_out);
+                    let _ = drain_sock_out_bounded(
+                        &mut stream,
+                        &mut sock_out,
+                        cancel,
+                        EOF_DRAIN_TIMEOUT,
+                    );
                     break;
                 }
             }
         }
-        if sock_in_ready {
-            match stream.read(&mut read_buf) {
-                Ok(0) => {
-                    disconnected = true;
-                    break;
-                }
-                Ok(n) => {
-                    sock_in.extend_from_slice(&read_buf[..n]);
-                    match decode_host_frames(&mut sock_in, &mut pty_in, master_fd) {
-                        Ok(true) | Err(()) => {
-                            disconnected = true;
-                            break;
-                        }
-                        Ok(false) => {}
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) => {}
-                Err(_) => {
-                    disconnected = true;
-                    break;
-                }
-            }
+        if sock_in_ready
+            && (!want_sock_in
+                || !read_viewer_frames(
+                    &mut stream,
+                    &mut read_buf,
+                    &mut sock_in,
+                    &mut pty_in,
+                    master_fd,
+                ))
+        {
+            disconnected = true;
+            break;
         }
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
