@@ -54,3 +54,103 @@ pub(super) async fn send_refusal(
     // close. The pipe reactor also completes pending writes before handle close.
     Ok(())
 }
+
+/// Best-effort typed `HelloRefusal` before challenge send so clients see an
+/// actionable error instead of a silent 0-byte EOF when peer verification fails.
+pub(super) async fn send_prechallenge_refusal(
+    stream: &NativeStream,
+    error: &SeError,
+    deadline: &Deadline,
+) {
+    let frame = se_types::ErrorEnvelope::new(error.body.clone(), &se_types::RenderCx::default())
+        .ok()
+        .and_then(|envelope| auth::encode_hello_refusal(&envelope).ok());
+    if let Some(frame) = frame {
+        let _ = send_refusal(stream, &frame, deadline).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::client::{ClientOptions, wire};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    fn dummy_endpoint() -> Result<EndpointRecord> {
+        let owner = se_types::ProcessInstance::from_observation(se_types::ProcessFields {
+            machine: se_types::MachineId::new("machine-test")?,
+            boot: se_types::BootId::new("boot-test")?,
+            pid: std::num::NonZeroU32::new(1).ok_or_else(|| SeError::invalid("pid", "nonzero"))?,
+            started: se_types::StartIdentity::Linux { start_ticks: 1 },
+            executable: se_types::NativePath::from_encoded(se_types::PathEncoding::UnixBytes(
+                b"/usr/bin/se".to_vec(),
+            ))?,
+            argv_sha256: se_types::Sha256::from_bytes([1; 32]),
+        })?;
+        Ok(EndpointRecord {
+            schema: 1,
+            address: crate::IpcEndpoint::UnixSocket(se_types::NativePath::from_encoded(
+                se_types::PathEncoding::UnixBytes(b"/tmp/se-test.sock".to_vec()),
+            )?),
+            epoch: se_types::HostEpoch {
+                owner,
+                generation: se_types::HostGeneration::new(1)?,
+            },
+            generation: se_types::Generation::new(1)?,
+            kind: crate::HostKind::Standalone,
+            listener_port: None,
+            api: se_types::API_VERSION,
+            package_version: "0.1.3".into(),
+            image_sha256: se_types::Sha256::from_bytes([7; 32]),
+        })
+    }
+
+    #[tokio::test]
+    async fn prechallenge_refusal_decodes_instead_of_eof_on_unix() -> Result<()> {
+        let (server, mut client) = std::os::unix::net::UnixStream::pair()
+            .map_err(|e| wire::io_failure("create unix socket pair", e))?;
+        server
+            .set_nonblocking(true)
+            .map_err(|e| wire::io_failure("set nonblocking", e))?;
+        let server = tokio::net::UnixStream::from_std(server)
+            .map_err(|e| wire::io_failure("wrap tokio unix stream", e))?;
+        let deadline = Deadline::from_options(&ClientOptions {
+            expected_generation: None,
+            timeout: std::time::Duration::from_secs(5),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })?;
+        let peer_error = SeError::new(se_types::Detail::IpcUnavailable(
+            se_types::details::IpcUnavailable {
+                endpoint: "protected local endpoint".into(),
+                reason: "access denied inspecting IPC peer process; run from the same non-elevated user session".into(),
+            },
+        ));
+        let send_task = tokio::spawn({
+            let deadline = deadline.clone();
+            async move {
+                send_prechallenge_refusal(&server, &peer_error, &deadline).await;
+            }
+        });
+        let endpoint = dummy_endpoint()?;
+        let received = tokio::task::spawn_blocking(move || {
+            let payload =
+                wire::read_payload_bounded(&mut client, wire::MAX_ENDPOINT_BYTES, &deadline)?;
+            auth::decode_challenge(payload.as_bytes(), &endpoint)
+        })
+        .await
+        .map_err(|_| SeError::invalid("join", "client read"))?;
+        let _ = send_task.await;
+        let Err(err) = received else {
+            return Err(SeError::invalid(
+                "prechallenge refusal",
+                "a typed refusal error instead of a challenge",
+            ));
+        };
+        assert!(matches!(
+            err.body.detail(),
+            se_types::Detail::IpcUnavailable(_)
+        ));
+        assert!(err.to_string().contains("non-elevated user session"));
+        Ok(())
+    }
+}

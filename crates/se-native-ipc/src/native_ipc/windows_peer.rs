@@ -129,6 +129,28 @@ fn check_live(process: &OwnedHandle) -> IpcNativeResult<()> {
     ))
 }
 
+const WINDOWS_PEER_ACCESS_DENIED: &str = "access denied inspecting IPC peer process; the client and runtime may be running at different Windows privilege levels or sessions (for example, an elevated/Administrator terminal or SSH session connecting to a standard-user runtime) — run from the same non-elevated user session";
+
+fn classify_peer_access_denied(cause: IpcNativeError) -> IpcNativeError {
+    const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+    let denied = cause.source.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            cause.source.raw_os_error(),
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == STATUS_ACCESS_DENIED
+        );
+    if denied {
+        return IpcNativeError {
+            code: IpcNativeErrorCode::UnsafeEndpoint,
+            operation: cause.operation,
+            source: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{WINDOWS_PEER_ACCESS_DENIED} ({})", cause.source),
+            ),
+        };
+    }
+    cause
+}
+
 fn process_identity(pid: u32) -> IpcNativeResult<(OwnedHandle, String, NonZeroU64)> {
     let process =
         crate::windows_process::open_query_process(pid, "pin IPC peer process").map_err(|e| {
@@ -138,8 +160,9 @@ fn process_identity(pid: u32) -> IpcNativeResult<(OwnedHandle, String, NonZeroU6
             // not proof that its process exited or that a PID is absent.
             if pid != 0 && cause.source.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
                 cause.code = IpcNativeErrorCode::PeerChanged;
+                return cause;
             }
-            cause
+            classify_peer_access_denied(cause)
         })?;
     // SAFETY: `process` retains a valid query-capable process handle for this call.
     let sid = unsafe { security::process_sid(process.as_raw_handle()) }
@@ -169,8 +192,9 @@ fn process_error(process: &OwnedHandle, mut cause: IpcNativeError) -> IpcNativeE
     if unsafe { crate::windows_process::process_is_live(process.as_raw_handle()) }.is_ok_and(|l| !l)
     {
         cause.code = IpcNativeErrorCode::PeerChanged;
+        return cause;
     }
-    cause
+    classify_peer_access_denied(cause)
 }
 pub(super) fn stop_server(
     channel: BorrowedIpc<'_>,
@@ -195,4 +219,39 @@ pub(super) fn stop_server(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_denied_classifies_elevation_boundary_distinctly() {
+        let denied = classify_peer_access_denied(error(
+            "pin IPC peer process",
+            io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32),
+        ));
+        assert_eq!(denied.code, IpcNativeErrorCode::UnsafeEndpoint);
+        let text = denied.to_string();
+        assert!(text.contains("different Windows privilege levels or sessions"));
+        assert!(text.contains("non-elevated user session"));
+
+        let nt_denied = classify_peer_access_denied(error(
+            "verify IPC peer executable mapping",
+            io::Error::from_raw_os_error(0xC000_0022_u32 as i32),
+        ));
+        assert_eq!(nt_denied.code, IpcNativeErrorCode::UnsafeEndpoint);
+        assert!(
+            nt_denied
+                .to_string()
+                .contains("different Windows privilege levels or sessions")
+        );
+
+        let generic = classify_peer_access_denied(error(
+            "pin IPC peer process",
+            io::Error::other("other failure"),
+        ));
+        assert_eq!(generic.code, IpcNativeErrorCode::Unreadable);
+        assert!(!generic.to_string().contains("non-elevated user session"));
+    }
 }
