@@ -22,7 +22,7 @@ pub(super) use super::owned::Work;
 /// relaunch before it stops the live agent.
 pub(super) struct Qualified {
     pub command: super::launch_util::ProviderExecutable,
-    pub window: Option<se_proc::WindowSpec>,
+    pub window: Option<super::window::SelectedWindow>,
     pub mode: se_proc::LaunchMode,
     pub policy: se_proc::LaunchPolicy,
 }
@@ -46,6 +46,8 @@ struct PreparedScope {
     prepared: PreparedLaunch,
     argv_sha256: [u8; 32],
     provider_pipes: bool,
+    #[cfg(unix)]
+    pty: Option<(super::window::TerminalViewer, super::pty_bridge::PtyPair)>,
 }
 struct LaunchMaterial {
     request: HarnessRequest,
@@ -145,7 +147,7 @@ impl LaunchCoordinator {
                     .await?;
             }
         }
-        if qualified.mode == LaunchMode::Window && cfg!(target_os = "linux") {
+        if qualified.mode == LaunchMode::Window && cfg!(unix) {
             invocation.environment.entries.retain(|(k, _)| k != "TERM");
             invocation
                 .environment
@@ -247,6 +249,17 @@ impl LaunchCoordinator {
         };
         let provider_pipes =
             qualified.mode.is_headless() || plan.profile.provider == se_store::Provider::Codex;
+        #[cfg(unix)]
+        let super::pty_bridge::ResolvedWindowPty {
+            spec: window_spec,
+            pty,
+        } = self
+            .on_pool(deadline, move || {
+                super::pty_bridge::resolve_window_pty(qualified.window)
+            })
+            .await?;
+        #[cfg(not(unix))]
+        let window_spec = qualified.window.map(|sel| sel.spec);
         let spec = LaunchSpec {
             executable_custody,
             lifecycle: plan.lifecycle.clone(),
@@ -257,7 +270,7 @@ impl LaunchCoordinator {
             environment: invocation.environment,
             stdio: empty_stdio(),
             mode: qualified.mode,
-            window: qualified.window,
+            window: window_spec,
             policy: qualified.policy,
             deadline: deadline.at(),
             notifications: work.wake.clone(),
@@ -292,6 +305,8 @@ impl LaunchCoordinator {
             prepared: prepared.prepared,
             argv_sha256: prepared.argv_sha256,
             provider_pipes,
+            #[cfg(unix)]
+            pty,
         })
     }
 
@@ -378,21 +393,48 @@ impl LaunchCoordinator {
         if provider_pipes {
             work.pending_transport = Some(io.host.clone());
         }
-        let native = self.native.clone();
+        #[cfg(unix)]
+        let (prepared, pty_slave_hold) = super::pty_bridge::start_pty_for_launch(
+            self,
+            work,
+            scope.prepared,
+            scope.pty,
+            provider_pipes,
+            plan.agent.name.clone(),
+            deadline,
+        )
+        .await?;
+        #[cfg(not(unix))]
+        let prepared = scope.prepared;
         let (ticket, transport, argv) = self
-            .on_pool(deadline, move || {
-                if provider_pipes {
-                    native
-                        .bind_stdio(&scope.prepared, io.child)
-                        .map_err(|e| error("provider stream binding", e))?;
-                }
-                match native.begin_launch(scope.prepared) {
-                    LaunchStart::Pending { ticket, .. } => Ok((ticket, io.host, scope.argv_sha256)),
-                    LaunchStart::Failed(failure) => Err(error("native launch", failure.error)),
-                }
-            })
+            .begin_prepared_launch(prepared, io, provider_pipes, scope.argv_sha256, deadline)
             .await?;
+        #[cfg(unix)]
+        drop(pty_slave_hold);
         Ok((request, ticket, transport, argv))
+    }
+
+    async fn begin_prepared_launch(
+        &self,
+        prepared: PreparedLaunch,
+        io: crate::ProviderIo,
+        provider_pipes: bool,
+        argv_sha256: [u8; 32],
+        deadline: &Deadline,
+    ) -> Result<(LaunchTicket, ProviderTransport, [u8; 32])> {
+        let native = self.native.clone();
+        self.on_pool(deadline, move || {
+            if provider_pipes {
+                native
+                    .bind_stdio(&prepared, io.child)
+                    .map_err(|e| error("provider stream binding", e))?;
+            }
+            match native.begin_launch(prepared) {
+                LaunchStart::Pending { ticket, .. } => Ok((ticket, io.host, argv_sha256)),
+                LaunchStart::Failed(failure) => Err(error("native launch", failure.error)),
+            }
+        })
+        .await
     }
 
     pub(super) async fn start(
@@ -745,54 +787,5 @@ impl LaunchCoordinator {
             mode,
             policy,
         })
-    }
-
-    /// Whether the provider's invoked path must be kept as an alias: a script,
-    /// or a link whose resolved image does not qualify on its own.
-    #[cfg(unix)]
-    pub(super) async fn alias_parent(
-        &self,
-        harness: &dyn crate::Harness,
-        executable: &std::path::Path,
-        deadline: &Deadline,
-    ) -> Result<bool> {
-        let selected = executable.to_path_buf();
-        let (image, script) = self
-            .on_pool(deadline, move || {
-                let image = se_proc::canonicalize_path(&selected)
-                    .map_err(|e| error("provider alias image", e))?;
-                let script = super::launch_util::script_launcher(&selected)?;
-                Ok((image, script))
-            })
-            .await?;
-        if script {
-            // A successful version probe does not make a script's image
-            // stable: its shebang interpreter can exec another runtime.
-            return Ok(true);
-        }
-        if image == executable {
-            return Ok(false);
-        }
-        // A plain native-provider symlink qualifies through its image
-        // too. Multicall dispatch still needs its invoked path.
-        let probe = ProbeRequest {
-            kind: harness.kind(),
-            command: image,
-        };
-        match harness
-            .probe(probe, call(self.store.generation, deadline)?)
-            .await
-        {
-            Ok(_) => Ok(false),
-            Err(e)
-                if matches!(
-                    e.body.detail(),
-                    Detail::ProviderIncompatible(_) | Detail::UsageInvalidValue(_)
-                ) =>
-            {
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
     }
 }

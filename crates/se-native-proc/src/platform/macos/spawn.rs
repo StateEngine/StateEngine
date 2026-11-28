@@ -113,7 +113,7 @@ impl Drop for Actions {
 }
 struct Attributes(libc::posix_spawnattr_t);
 impl Attributes {
-    fn new() -> ProcResult<Self> {
+    fn new(new_session: bool) -> ProcResult<Self> {
         let mut value = MaybeUninit::uninit();
         // SAFETY: native constructor initializes the exact opaque output on success.
         check("posix_spawnattr_init", unsafe {
@@ -141,11 +141,18 @@ impl Attributes {
         check("posix_spawnattr_setsigdefault", unsafe {
             libc::posix_spawnattr_setsigdefault(&mut value.0, &mask)
         })?;
-        // SAFETY: zero requests the new child's own PID as its process group.
-        check("posix_spawnattr_setpgroup", unsafe {
-            libc::posix_spawnattr_setpgroup(&mut value.0, 0)
-        })?;
-        let flags = libc::POSIX_SPAWN_SETPGROUP
+        let group_flag = if new_session {
+            // POSIX_SPAWN_SETSID creates a new session and sets pgid == pid atomically,
+            // enabling TIOCSCTTY on the child's private PTY slave.
+            libc::POSIX_SPAWN_SETSID
+        } else {
+            // SAFETY: zero requests the new child's own PID as its process group.
+            check("posix_spawnattr_setpgroup", unsafe {
+                libc::posix_spawnattr_setpgroup(&mut value.0, 0)
+            })?;
+            libc::POSIX_SPAWN_SETPGROUP
+        };
+        let flags = group_flag
             | libc::POSIX_SPAWN_SETSIGMASK
             | libc::POSIX_SPAWN_SETSIGDEF
             | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
@@ -196,7 +203,7 @@ pub(super) fn begin(spec: LaunchSpec, helper: &Path) -> ProcResult<Child> {
     }
     actions.dup(&child_control, attach::CONTROL)?;
     actions.dup(&child_events, attach::EVENTS)?;
-    let attributes = Attributes::new()?;
+    let attributes = Attributes::new(spec.window == Some(WindowSpec::UnixPtyBridge))?;
     // Allocate all retained bookkeeping before the child can exist.
     let protocol = Vec::with_capacity(8);
     let mut pid: libc::pid_t = 0;
