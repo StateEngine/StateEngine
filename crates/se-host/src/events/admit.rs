@@ -97,11 +97,13 @@ pub(crate) fn admit_subscribe(
             PresentedAuthority::OwnerProof { .. } => {
                 let (admission, _) = context.caller(
                     &mut phase,
-                    peer,
-                    connection,
-                    override_authority,
-                    grant,
-                    presence,
+                    crate::runtime::admission::CallerProof {
+                        peer,
+                        connection,
+                        override_authority,
+                        grant,
+                        presence,
+                    },
                     crate::OwnerInventoryMode::ReadOnly,
                 )?;
                 let Actor::Human(human) = admission.actor else {

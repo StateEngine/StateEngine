@@ -262,6 +262,67 @@ fn scope_inventory(
     };
     inv.processes[0].state = ProcessState::Starting;
     inv.processes[0].identity.root_identity = RootIdentityState::Unpublished;
+    inv.processes[0].identity.containment = ContainmentFact::Uncontained {
+        cause: ContainmentCause::NoDelegation,
+        observed_at_us: 1,
+        probe: None,
+    };
+    inv.processes[0].identity.custody.record = encode_checkpoint(&checkpoint)?;
+    Ok((f, inv))
+}
+
+fn root_inventory(
+    owner: ProcessIdentity,
+    pre_exec: ProcessIdentity,
+) -> Result<(Fixture, OwnerGuardInventory), Box<dyn std::error::Error>> {
+    let (f, mut inv) = scope_inventory(owner.clone())?;
+    let lifecycle = inv.processes[0].identity.record.clone();
+    let reservation = LaunchReservation {
+        format_version: 1,
+        lifecycle: lifecycle.clone(),
+        host: HostInstanceId([31; 16]),
+        owner,
+        generation: GenerationId::new(1)?,
+        scope_nonce: [37; 16],
+        parent: ReservationParent::LinuxTracked,
+        created_at_unix_ns: 1,
+    };
+    let scope = ScopeCheckpoint {
+        reservation,
+        parent: ReservationParent::LinuxTracked,
+        scope: ScopeIdentity::LinuxPrepared { nonce: [37; 16] },
+        guarantee: ContainmentGuarantee::Uncontained {
+            reason: UncontainedReason::NoDelegation,
+        },
+    };
+    let checkpoint = Checkpoint {
+        format_version: 1,
+        lifecycle,
+        principal: CheckpointPrincipal::Agent(f.a.clone()),
+        session: None,
+        root_identity: RootPublication::Identified,
+        checkpoint: CheckpointKind::Root(RootCheckpoint {
+            scope,
+            pre_exec: pre_exec.clone(),
+            macos_boot_session: None,
+            intended_executable: pre_exec.image.clone(),
+        }),
+    };
+    let argv_sha256 = se_types::Sha256::from_bytes([9; 32]);
+    let instance = se_types::ProcessInstance::from_observation(se_types::ProcessFields {
+        machine: pre_exec.machine.clone(),
+        boot: se_types::BootId::new("boot-test")?,
+        pid: std::num::NonZeroU32::new(pre_exec.pid.0).ok_or("nonzero pid")?,
+        started: match pre_exec.start {
+            StartIdentity::Linux { start_ticks } => se_types::StartIdentity::Linux { start_ticks },
+            _ => return Err("native Linux start identity required".into()),
+        },
+        executable: se_types::NativePath::from_local(pre_exec.image)?,
+        argv_sha256,
+    })?;
+    inv.processes[0].state = ProcessState::Starting;
+    inv.processes[0].identity.root_identity = RootIdentityState::Identified;
+    inv.processes[0].identity.instance = RecordedIdentity::Present(instance);
     inv.processes[0].identity.custody.record = encode_checkpoint(&checkpoint)?;
     Ok((f, inv))
 }
@@ -271,7 +332,7 @@ fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead
 -> Check {
     use se_host::{OwnerInventoryMode, decode_owner_inventory_with_mode};
 
-    // 1. Live host with pending Starting Scope checkpoint:
+    // 1. Live host with valid pending Starting Scope checkpoint:
     //    Strict still refuses with retryable StateConflict; ReadOnly succeeds and
     //    flags has_live_pending_custody so human-terminal presence stays withheld.
     let (_f, live_scope) = scope_inventory(owner()?)?;
@@ -288,7 +349,37 @@ fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead
     assert!(readonly.has_live_pending_custody);
     assert!(readonly.records.is_empty());
 
-    // 2. Dead host with unpublished Starting Scope checkpoint:
+    // 2. Inconsistent pending Scope (e.g. ContainmentFact::NotLaunched or wrong state)
+    //    MUST still refuse with SourceUnreadable even in ReadOnly mode.
+    let mut bad_containment = live_scope.clone();
+    bad_containment.processes[0].identity.containment = ContainmentFact::NotLaunched;
+    let bad_err = decode_owner_inventory_with_mode(&bad_containment, OwnerInventoryMode::ReadOnly)
+        .err()
+        .ok_or("ReadOnly mode unexpectedly admitted inconsistent Scope containment")?;
+    assert_eq!(bad_err.body.code(), Code::SourceUnreadable);
+
+    // 3. Live host with pending Starting Root checkpoint:
+    //    Strict refuses with StateConflict; ReadOnly MUST emit the identified root
+    //    ProcessRecord into `records` (never skip it) so observe_owner still catches
+    //    callers inside the pending root's tree.
+    let live_owner = owner()?;
+    let (_f_root, live_root) = root_inventory(live_owner.clone(), live_owner.clone())?;
+    let root_strict = decode_owner_inventory_with_mode(&live_root, OwnerInventoryMode::Strict)
+        .err()
+        .ok_or("Strict mode unexpectedly admitted live pending Root")?;
+    assert_eq!(root_strict.body.code(), Code::StateConflict);
+
+    let root_readonly = decode_owner_inventory_with_mode(&live_root, OwnerInventoryMode::ReadOnly)?;
+    assert!(root_readonly.has_live_pending_custody);
+    assert_eq!(root_readonly.records.len(), 1);
+    assert_eq!(root_readonly.records[0].root, live_owner);
+    let observed = observe_owner_self(&root_readonly.records).map_err(native)?;
+    assert!(
+        !observed.agent_trees().is_empty(),
+        "pending Root must remain detectable in caller ancestry"
+    );
+
+    // 4. Dead host with unpublished Starting Scope checkpoint:
     //    Cross-host crash/recovery custody MUST still refuse even in ReadOnly mode.
     let mut dead_owner = owner()?;
     let StartIdentity::Linux { start_ticks } = &mut dead_owner.start else {
@@ -304,7 +395,7 @@ fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead
     assert_eq!(dead_err.body.code(), Code::SourceUnreadable);
     assert_eq!(dead_err.body.retry(), &Retry::Never);
 
-    // 3. Corrupt custody MUST still refuse even in ReadOnly mode.
+    // 5. Corrupt custody MUST still refuse even in ReadOnly mode.
     let mut corrupt = live_scope;
     corrupt.processes[0].identity.custody.record = b"{broken".to_vec();
     let corrupt_err = decode_owner_inventory_with_mode(&corrupt, OwnerInventoryMode::ReadOnly)

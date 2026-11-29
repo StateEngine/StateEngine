@@ -32,6 +32,7 @@ enum PendingOwnerDecision {
     Continue,
     SkipDeadReservation,
     SkipLivePendingReadOnly,
+    EmitLivePendingRoot(Box<ProcessRecord>),
 }
 
 pub fn decode_owner_inventory(inventory: &OwnerGuardInventory) -> Result<Vec<ProcessRecord>> {
@@ -55,6 +56,11 @@ pub fn decode_owner_inventory_with_mode(
             PendingOwnerDecision::SkipDeadReservation => continue,
             PendingOwnerDecision::SkipLivePendingReadOnly => {
                 has_live_pending_custody = true;
+                continue;
+            }
+            PendingOwnerDecision::EmitLivePendingRoot(record) => {
+                has_live_pending_custody = true;
+                records.push(*record);
                 continue;
             }
         }
@@ -133,7 +139,7 @@ fn check_pending_owner(
             && matches!(value.state, se_proc::NativeState::Running | se_proc::NativeState::Stopped))
     {
         if mode == OwnerInventoryMode::ReadOnly {
-            return Ok(PendingOwnerDecision::SkipLivePendingReadOnly);
+            return classify_live_pending_readonly(checkpoint, state, identity);
         }
         return Err(se_types::ErrorBody::new(se_types::Detail::StateConflict(
             se_types::details::StateConflict {
@@ -172,6 +178,170 @@ fn check_pending_owner(
     } else {
         Ok(PendingOwnerDecision::Continue)
     }
+}
+
+fn classify_live_pending_readonly(
+    checkpoint: &se_proc::Checkpoint,
+    state: ProcessState,
+    identity: &se_store::ProcessIdentityRecord,
+) -> Result<PendingOwnerDecision> {
+    match &checkpoint.checkpoint {
+        CheckpointKind::Reservation(_) => {
+            if state == ProcessState::Reserved
+                && matches!(identity.instance, RecordedIdentity::Absent { .. })
+                && matches!(identity.containment, ContainmentFact::NotLaunched)
+            {
+                Ok(PendingOwnerDecision::SkipLivePendingReadOnly)
+            } else {
+                Err(unreadable(
+                    "pending reservation custody differs from the protected process index",
+                ))
+            }
+        }
+        CheckpointKind::Scope(scope) => {
+            if state == ProcessState::Starting
+                && matches!(identity.instance, RecordedIdentity::Absent { .. })
+                && containment_matches_scope(&scope.scope, scope.guarantee, &identity.containment)
+            {
+                Ok(PendingOwnerDecision::SkipLivePendingReadOnly)
+            } else {
+                Err(unreadable(
+                    "pending scope custody differs from the protected process index",
+                ))
+            }
+        }
+        CheckpointKind::Root(root) => {
+            if state != ProcessState::Starting
+                || !containment_matches_scope(
+                    &root.scope.scope,
+                    root.scope.guarantee,
+                    &identity.containment,
+                )
+            {
+                return Err(unreadable(
+                    "pending root custody differs from the protected process index",
+                ));
+            }
+            let record = pending_root_record(checkpoint, root, identity)?;
+            Ok(PendingOwnerDecision::EmitLivePendingRoot(Box::new(record)))
+        }
+        _ => Ok(PendingOwnerDecision::Continue),
+    }
+}
+
+fn containment_matches_scope(
+    scope: &se_proc::ScopeIdentity,
+    guarantee: se_proc::ContainmentGuarantee,
+    containment: &ContainmentFact,
+) -> bool {
+    match (guarantee, containment) {
+        (
+            se_proc::ContainmentGuarantee::KernelScope { .. },
+            ContainmentFact::Contained { kind, .. },
+        ) => matches!(
+            (scope, kind),
+            (
+                se_proc::ScopeIdentity::WindowsJob { .. },
+                se_store::ContainmentKind::Job
+            ) | (
+                se_proc::ScopeIdentity::LinuxCgroup { .. },
+                se_store::ContainmentKind::Cgroup
+            )
+        ),
+        (
+            se_proc::ContainmentGuarantee::TrackedTree { .. },
+            ContainmentFact::Uncontained {
+                cause: se_store::ContainmentCause::NoDelegation,
+                ..
+            },
+        ) => true,
+        (
+            se_proc::ContainmentGuarantee::Uncontained { reason },
+            ContainmentFact::Uncontained { cause, .. },
+        ) => matches!(
+            (reason, cause),
+            (
+                se_proc::UncontainedReason::NoUserManager,
+                se_store::ContainmentCause::NoUserManager
+            ) | (
+                se_proc::UncontainedReason::NoDelegation,
+                se_store::ContainmentCause::NoDelegation
+            ) | (
+                se_proc::UncontainedReason::CgroupV2Absent,
+                se_store::ContainmentCause::CgroupV2Absent
+            ) | (
+                se_proc::UncontainedReason::CgroupUnreadable,
+                se_store::ContainmentCause::CgroupUnreadable
+            ) | (
+                se_proc::UncontainedReason::ScopeCreateFailed,
+                se_store::ContainmentCause::ScopeCreateFailed
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn pending_root_record(
+    checkpoint: &se_proc::Checkpoint,
+    root: &se_proc::RootCheckpoint,
+    identity: &se_store::ProcessIdentityRecord,
+) -> Result<ProcessRecord> {
+    let RecordedIdentity::Present(instance) = &identity.instance else {
+        return Err(unreadable(
+            "pending root custody has no readable recorded root identity",
+        ));
+    };
+    let (scope, entry) = match &root.scope.scope {
+        se_proc::ScopeIdentity::WindowsJob { .. } => (
+            root.scope.scope.clone(),
+            se_proc::EntryMethod::WindowsJobList,
+        ),
+        se_proc::ScopeIdentity::LinuxCgroup { .. } => {
+            (root.scope.scope.clone(), se_proc::EntryMethod::LinuxClone3)
+        }
+        se_proc::ScopeIdentity::LinuxTracked { .. } => (
+            root.scope.scope.clone(),
+            se_proc::EntryMethod::LinuxProcessGroup,
+        ),
+        se_proc::ScopeIdentity::LinuxPrepared { .. } => (
+            se_proc::ScopeIdentity::LinuxTracked {
+                process_group: root.pre_exec.pid,
+                root: root.pre_exec.clone(),
+            },
+            se_proc::EntryMethod::LinuxProcessGroup,
+        ),
+        se_proc::ScopeIdentity::MacOsTracked { .. } => (
+            root.scope.scope.clone(),
+            se_proc::EntryMethod::TerminalAttach,
+        ),
+        se_proc::ScopeIdentity::MacOsPrepared { .. } => (
+            se_proc::ScopeIdentity::MacOsTracked {
+                process_group: root.pre_exec.pid,
+                root: root.pre_exec.clone(),
+            },
+            se_proc::EntryMethod::TerminalAttach,
+        ),
+    };
+    let record = ProcessRecord {
+        format_version: checkpoint.format_version,
+        lifecycle: checkpoint.lifecycle.clone(),
+        host: root.scope.reservation.host,
+        owner: root.scope.reservation.owner.clone(),
+        generation: root.scope.reservation.generation,
+        root: root.pre_exec.clone(),
+        macos_boot_session: root.macos_boot_session.clone(),
+        scope,
+        tracked_obligations: None,
+        guarantee: root.scope.guarantee,
+        entry,
+        state: LifecycleState::Starting,
+        ownership_release: None,
+        exit_status: None,
+        observed_at_unix_ns: root.scope.reservation.created_at_unix_ns,
+        argv_sha256: *instance.fields().argv_sha256.as_bytes(),
+    };
+    verify_recorded_root(&record, identity)?;
+    Ok(record)
 }
 #[cfg(windows)]
 fn check_windows_prepared_job(

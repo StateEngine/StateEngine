@@ -17,11 +17,13 @@ impl AdmissionContext {
             self.check_generation(&phase)?;
             let (admission, terminal) = self.caller(
                 &mut phase,
-                peer,
-                connection,
-                override_authority,
-                grant,
-                presence,
+                CallerProof {
+                    peer,
+                    connection,
+                    override_authority,
+                    grant,
+                    presence,
+                },
                 OwnerInventoryMode::Strict,
             )?;
             if requires_terminal {

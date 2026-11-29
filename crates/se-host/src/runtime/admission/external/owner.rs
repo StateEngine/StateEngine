@@ -37,11 +37,13 @@ impl AdmissionContext {
     ) -> Result<(ProjectId, AgentId)> {
         let (admission, _) = self.caller(
             phase,
-            peer,
-            connection,
-            override_authority,
-            grant,
-            presence,
+            CallerProof {
+                peer,
+                connection,
+                override_authority,
+                grant,
+                presence,
+            },
             OwnerInventoryMode::Strict,
         )?;
         if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
@@ -92,11 +94,13 @@ impl AdmissionContext {
         }
         let (admission, _terminal) = self.caller(
             phase,
-            peer,
-            connection,
-            None,
-            grant,
-            presence,
+            CallerProof {
+                peer,
+                connection,
+                override_authority: None,
+                grant,
+                presence,
+            },
             OwnerInventoryMode::Strict,
         )?;
         if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
