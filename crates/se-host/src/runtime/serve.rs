@@ -456,7 +456,9 @@ async fn serve_external_exchange(
 
 // The authenticated caller's clock already includes connection/authentication.
 // Starting another thirty seconds here loses the stop reply at the client.
-fn shutdown_bound(stop: Option<&AuthorizedStop>) -> Result<Deadline> {
+/// The authorized stop's own deadline, or for a signal the clean-close bound
+/// for this store; either may exceed an ordinary call for a large store.
+fn shutdown_bound(stop: Option<&AuthorizedStop>, state: &std::path::Path) -> Result<Deadline> {
     let timeout = match stop {
         Some(stop) => {
             let now = u64::try_from(super::start::now_unix_micros()?)
@@ -465,9 +467,9 @@ fn shutdown_bound(stop: Option<&AuthorizedStop>) -> Result<Deadline> {
                 stop.request()?.deadline_at.get().saturating_sub(now).max(1),
             )
         }
-        None => CALL_TIMEOUT,
+        None => crate::lifecycle_bound::shutdown_timeout(state),
     };
-    options(timeout)
+    crate::lifecycle_bound::deadline(timeout)
 }
 
 pub(crate) fn options(timeout: std::time::Duration) -> Result<Deadline> {

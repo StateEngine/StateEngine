@@ -107,7 +107,8 @@ async fn finish_owner_shutdown(
     generation: api::Generation,
     exited: oneshot::Sender<Stopped>,
 ) {
-    let receipt = match support::deadline(SHUTDOWN_BUDGET) {
+    let bound = crate::lifecycle_bound::shutdown_timeout(&exit.runtime.state_directory);
+    let receipt = match crate::lifecycle_bound::deadline(bound) {
         Ok(deadline) => {
             let report = exit.finish(&deadline).await;
             // Pending obligations and close errors stay unresolved;
@@ -252,7 +253,11 @@ async fn take_ownership(
     HostedRouter,
 )> {
     require_process_supervision()?;
-    let deadline = support::deadline(inputs.timeout)?;
+    // A pending migration backs the store up first, inside this same bound.
+    let deadline = crate::lifecycle_bound::deadline(crate::lifecycle_bound::startup_timeout(
+        inputs.timeout,
+        &inputs.home,
+    ))?;
     let poisoned = inputs.poisoned;
     let router_fence = inputs.router_fence;
     let current = support::current_epoch(inputs.epoch.generation.0, &inputs.home)?;
