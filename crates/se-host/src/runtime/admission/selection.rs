@@ -16,7 +16,7 @@ impl AdmissionContext {
         if act_as {
             return Err(SeError::invalid(
                 "--as",
-                "a seat command (whoami, msg list|read|ack|dismiss|send, working-state, session publish-turn, atlas inspect|find|changes); this request runs as the Owner or its session, so drop --as",
+                "an agent operation; this request runs as the Owner or its session, so drop --as",
             ));
         }
         Ok(())

@@ -363,7 +363,7 @@ impl LiveHost {
 }
 
 #[test]
-fn external_claim_approval_one_shot_and_narrow_allowlist() -> Check {
+fn external_claim_approval_one_shot_and_agent_tool_parity() -> Check {
     let h = LiveHost::start_fresh()?;
     // Non-external agent is refused at claim open.
     assert!(
@@ -398,7 +398,7 @@ fn external_claim_approval_one_shot_and_narrow_allowlist() -> Check {
     assert_eq!(delivered.session_id, approve_out.session_id);
     assert!(delivered.capability.starts_with("sext1."));
 
-    // Allowed Phase 1 operations succeed.
+    // Agent operations succeed, as for a launched agent.
     let whoami = h.external_op(
         &delivered.capability,
         "identity.whoami",
@@ -433,27 +433,16 @@ fn external_claim_approval_one_shot_and_narrow_allowlist() -> Check {
         None,
     )?;
 
-    // Privileged / out-of-allowlist operations are refused at host admission!
-    for (op, args, key) in [
-        (
-            "agent.launch",
-            serde_json::json!({"agent": h.regular_agent.as_str()}),
-            Some("ext-deny-1"),
-        ),
-        (
-            "agent.stop",
-            serde_json::json!({"agent": h.regular_agent.as_str()}),
-            Some("ext-deny-2"),
-        ),
-        (
-            "delegate.start",
-            serde_json::json!({"task": "hi"}),
-            Some("ext-deny-3"),
-        ),
-        ("config.list", serde_json::json!({}), None),
-        ("project.status", serde_json::json!({}), None),
-    ] {
-        let res = h.external_op(&delivered.capability, op, args, key);
+    h.external_op(
+        &delivered.capability,
+        "captain.show",
+        serde_json::json!({}),
+        None,
+    )?;
+
+    // Owner operations are refused at host admission.
+    for op in ["config.list", "agent.list"] {
+        let res = h.external_op(&delivered.capability, op, serde_json::json!({}), None);
         assert!(res.is_err(), "external seat must refuse `{op}`");
     }
 
@@ -500,7 +489,8 @@ fn verify_in_band_switch_refused(h: &LiveHost, capability: &str) -> Check {
 }
 
 fn verify_external_mcp_tools(h: &LiveHost) -> Check {
-    // MCP tools/list for an external seat advertises ONLY the 9 allowlisted tools (never se_join!).
+    // Before approval an external seat lists a launched agent's tools, with
+    // Atlas only when configured (this backend has no configuration).
     struct DummyExternal;
     impl se_host::mcp::McpBackend for DummyExternal {
         fn is_external_seat(&self) -> bool {
@@ -535,13 +525,15 @@ fn verify_external_mcp_tools(h: &LiveHost) -> Check {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 9, "expected 9 external tools, got {names:?}");
-    assert!(names.contains(&"stateengine_session_publish_turn"));
-    assert!(
-        !names
-            .iter()
-            .any(|n| n.contains("join") || n.contains("launch") || n.contains("delegate"))
-    );
+    for expected in [
+        "stateengine_session_publish_turn",
+        "stateengine_status",
+        "stateengine_agent_launch",
+        "stateengine_delegate",
+    ] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.starts_with("stateengine_atlas")));
     Ok(())
 }
 

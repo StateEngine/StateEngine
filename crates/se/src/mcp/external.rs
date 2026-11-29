@@ -305,6 +305,26 @@ impl McpBackend for ExternalBackend {
         true
     }
 
+    fn external_seat_approved(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| matches!(&*state, ClaimState::Approved(_)))
+    }
+
+    fn configured_atlas(&mut self) -> Option<Result<bool>> {
+        Some(super::backend::configured_atlas(Some(
+            self.spec.state_home.clone(),
+        )))
+    }
+
+    async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {
+        let status = self.call_sync(
+            &capability,
+            AnyOp::ProjectStatus(se_core::ops::ProjectStatus::default()),
+        );
+        super::backend::atlas_after_status(status, Some(self.spec.state_home.clone()))
+    }
+
     fn capability(
         &mut self,
         metadata: Option<&Value>,
