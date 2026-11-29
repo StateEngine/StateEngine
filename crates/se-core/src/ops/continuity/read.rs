@@ -164,6 +164,11 @@ pub(super) fn gather<R: Snapshot>(
         .map_err(|e| store_error(&e))?;
     window_omission(
         "recent_turns",
+        identity.principal.preview
+            && orient
+            && limit == DEFAULT_RESUME_LIMIT
+            && input.byte_budget == DEFAULT_BYTES
+            && input.since.is_none(),
         turns.window(),
         &identity.history()?,
         "stateengine_event_read",
@@ -413,6 +418,7 @@ fn turn_omissions(
     }
     window_omission(
         "unread",
+        false,
         mail.page.window(),
         &mail_command(identity)?,
         "stateengine_msg_list",
@@ -447,6 +453,7 @@ pub(super) fn omission(
 }
 fn window_omission(
     section: &str,
+    default_tail: bool,
     window: &Window,
     command: &AgentCommand,
     tool: &str,
@@ -455,6 +462,7 @@ fn window_omission(
     if !window.complete() {
         let reason = match window.omitted().reason {
             Some(OmissionReason::Budget) => "source byte budget",
+            Some(OmissionReason::Limit) if default_tail => DEFAULT_TAIL_REASON,
             Some(OmissionReason::Limit) => "source row limit",
             Some(OmissionReason::Unreadable) => "source unreadable",
             _ => "source incomplete",

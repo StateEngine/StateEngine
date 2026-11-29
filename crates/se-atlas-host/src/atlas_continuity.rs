@@ -228,12 +228,9 @@ pub fn attach(
     output: &mut se_core::ops::AnyOutput,
     context_bytes: Option<u32>,
 ) -> Result<()> {
-    if !matches!(
-        (&admission.actor, &admission.session),
-        (Actor::Agent(_), Some(_))
-    ) {
+    let (Actor::Agent(viewer), Some(_)) = (&admission.actor, &admission.session) else {
         return Ok(());
-    }
+    };
     if !matches!(
         output,
         se_core::ops::AnyOutput::Resume(_) | se_core::ops::AnyOutput::SessionContext(_)
@@ -257,12 +254,7 @@ pub fn attach(
                     600,
                 )?,
             }
-            let orientation = orientation(
-                owner,
-                admission,
-                value.value.assignments.clone(),
-                value.value.more_assignments,
-            );
+            let orientation = orientation(owner, admission, Vec::new(), false);
             se_core::orientation::attach_resume(&mut value.value, orientation)?;
         }
         se_core::ops::AnyOutput::SessionContext(value) => {
@@ -288,9 +280,6 @@ pub fn attach(
                     600,
                 )?,
             }
-            let Actor::Agent(viewer) = &admission.actor else {
-                return Ok(());
-            };
             let (assignments, more) = held_assignments(read, admission, viewer);
             se_core::orientation::attach_context(
                 &mut value.value,

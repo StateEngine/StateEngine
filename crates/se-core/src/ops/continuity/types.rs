@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_BYTES: u32 = 8192;
 pub const MAX_BYTES: u32 = 1048576;
 pub(super) const DEFAULT_RESUME_LIMIT: u16 = 3;
+pub(super) const DEFAULT_TAIL_REASON: &str = "default turn preview limit";
 fn default_resume_limit() -> u16 {
     DEFAULT_RESUME_LIMIT
 }
@@ -178,15 +179,25 @@ pub struct ResumeOutput {
 }
 impl ResumeOutput {
     pub fn exit_code(&self) -> u8 {
-        // Owner inspection can fit a healthy history to its packet budget.
-        // Keep complete=false and the recovery commands; actual agent resumes
-        // and missing/unreadable sources still require their existing reads.
+        // A healthy owner preview can succeed with a bounded history tail.
+        let default_tail = self
+            .omissions
+            .iter()
+            .any(|item| item.reason == DEFAULT_TAIL_REASON);
         let preview_turn_budget_only = self.principal.preview
             && self.unread.window().complete()
+            && !self.more_assignments
             && !self.omissions.is_empty()
             && self.omissions.iter().all(|item| {
-                item.section == "recent_turns"
-                    && item.reason == "packet byte budget"
+                (matches!(
+                    (item.section.as_str(), item.reason.as_str()),
+                    (
+                        "recent_turns",
+                        "packet byte budget" | "byte budget" | DEFAULT_TAIL_REASON
+                    )
+                ) || (default_tail
+                    && item.section == "recent_turn_content"
+                    && item.reason == "UTF-8 content preview"))
                     && item.count.is_some_and(|count| count > 0)
             });
         if self.resume_status == "integrity_blocked"

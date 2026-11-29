@@ -274,6 +274,11 @@ fn attach_resume_prepared(
             "one attachment per packet",
         ));
     }
+    let cold = output.since.is_none()
+        && prepared
+            .advance
+            .as_ref()
+            .is_some_and(|advance| advance.expected_cursor.is_none());
     if output.principal.preview || output.principal.session_id.is_none() {
         prepared.advance = None;
     }
@@ -290,7 +295,7 @@ fn attach_resume_prepared(
         let status = &prepared.section.code_status;
         output.complete = was_complete
             && (status.complete
-                || (output.since.is_none()
+                || (cold
                     && prepared.current
                     && status.state == ResumeCodeState::BaselineGap
                     && status.omitted == Some(0)

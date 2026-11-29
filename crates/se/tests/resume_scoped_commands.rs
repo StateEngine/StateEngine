@@ -194,7 +194,7 @@ fn preview_modes_show_partial_context(f: &Fixture, args: [&str; 7]) -> Check {
         let output = run(f, &words)?;
         assert_eq!(
             output.status.code(),
-            Some(2),
+            Some(0),
             "{mode}: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -209,12 +209,15 @@ fn preview_modes_show_partial_context(f: &Fixture, args: [&str; 7]) -> Check {
                 omissions
                     .iter()
                     .any(|item| item["section"] == "recent_turns"
-                        && item["reason"] == "source row limit")
+                        && item["reason"] == "default turn preview limit")
             );
             assert!(serde_json::to_vec(&value)?.len() <= 8192);
         } else if mode == "--no-color" {
             let text = String::from_utf8(output.stdout)?;
-            assert!(text.contains("Omitted recent_turns") && text.contains("source row limit"));
+            assert!(
+                text.contains("Omitted recent_turns")
+                    && text.contains("default turn preview limit")
+            );
             assert!(text.contains("complete: false"));
         }
     }
