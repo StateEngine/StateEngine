@@ -140,6 +140,73 @@ fn attach_loop_drains_socket_tail_after_host_close_under_stdout_backpressure() -
 }
 
 #[test]
+fn attach_loop_drains_tail_when_outbound_write_fails_after_host_close() -> io::Result<()> {
+    let mut in_pipe = [-1i32; 2];
+    let mut out_pipe = [-1i32; 2];
+    // SAFETY: pipe creates fresh descriptors for stdin and stdout.
+    assert_eq!(unsafe { libc::pipe(in_pipe.as_mut_ptr()) }, 0);
+    // SAFETY: pipe creates fresh descriptors for stdin and stdout.
+    assert_eq!(unsafe { libc::pipe(out_pipe.as_mut_ptr()) }, 0);
+    // SAFETY: freshly created owned pipe ends.
+    let in_read = unsafe { File::from_raw_fd(in_pipe[0]) };
+    // SAFETY: freshly created owned pipe ends.
+    let mut in_write = unsafe { File::from_raw_fd(in_pipe[1]) };
+    // SAFETY: freshly created owned pipe ends.
+    let mut out_read = unsafe { File::from_raw_fd(out_pipe[0]) };
+    // SAFETY: freshly created owned pipe ends.
+    let out_write = unsafe { File::from_raw_fd(out_pipe[1]) };
+
+    // Queue readable stdin input so the attach loop queues outbound sock_out
+    // frames that will hit EPIPE/ECONNRESET once the host side closes.
+    in_write.write_all(b"viewer-input-after-host-close\n")?;
+    in_write.flush()?;
+
+    let (mut client, mut server) = UnixStream::pair()?;
+    let marker = b"FINAL-TAIL-DESPITE-OUTBOUND-EPIPE";
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let block = vec![b'C'; PTY_BRIDGE_MAX_CHUNK];
+        let mut frame = Vec::with_capacity(5 + block.len());
+        for _ in 0..8 {
+            frame.clear();
+            push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, &block);
+            server.write_all(&frame)?;
+        }
+        frame.clear();
+        push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, marker);
+        push_frame(&mut frame, PTY_BRIDGE_TAG_EOF, &[]);
+        server.write_all(&frame)?;
+        drop(server);
+        Ok(())
+    });
+
+    let signals = SignalPipe::install()?;
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let mut out = Vec::new();
+        out_read.read_to_end(&mut out)?;
+        Ok(out)
+    });
+
+    run_tty_attach_loop_fds(
+        in_read.as_raw_fd(),
+        out_write.as_raw_fd(),
+        &mut client,
+        &signals,
+    )?;
+    drop(out_write);
+    drop(in_write);
+    sender
+        .join()
+        .map_err(|_| io::Error::other("sender panicked"))??;
+    let drained = reader
+        .join()
+        .map_err(|_| io::Error::other("reader panicked"))??;
+    assert_eq!(drained.len(), 8 * PTY_BRIDGE_MAX_CHUNK + marker.len());
+    assert!(drained.ends_with(marker));
+    Ok(())
+}
+
+#[test]
 fn read_exact_until_rejects_expired_deadline_with_queued_bytes() -> io::Result<()> {
     let (mut a, mut b) = UnixStream::pair()?;
     a.set_nonblocking(true)?;

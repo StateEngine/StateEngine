@@ -596,7 +596,7 @@ fn build_attach_pollfds(
     [
         p(
             stdin_fd,
-            if sock_out_len < HIGH_WATER {
+            if stdin_fd >= 0 && sock_out_len < HIGH_WATER {
                 libc::POLLIN
             } else {
                 0
@@ -606,6 +606,37 @@ fn build_attach_pollfds(
         p(stdout_fd, if tty_out_len > 0 { libc::POLLOUT } else { 0 }),
         p(sig_fd, libc::POLLIN),
     ]
+}
+
+/// Read available host socket bytes into `tty_out`. Returns `Ok(true)` on EOF,
+/// `Ok(false)` to keep reading, or `Err(())` on fatal I/O or framing error.
+fn read_attach_socket(
+    stream: &mut UnixStream,
+    in_buf: &mut [u8],
+    sock_in: &mut Vec<u8>,
+    tty_out: &mut Vec<u8>,
+) -> std::result::Result<bool, ()> {
+    match stream.read(in_buf) {
+        Ok(0) => Ok(true),
+        Ok(n) => {
+            sock_in.extend_from_slice(&in_buf[..n]);
+            decode_frames(sock_in, |tag, payload| {
+                if tag == PTY_BRIDGE_TAG_DATA {
+                    tty_out.extend_from_slice(payload);
+                }
+            })
+            .map_err(|_| ())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(()),
+    }
 }
 
 fn run_tty_attach_loop_fds(
@@ -624,10 +655,11 @@ fn run_tty_attach_loop_fds(
     let mut sock_out = Vec::with_capacity(4096);
     let mut tty_out = Vec::with_capacity(4096);
     let mut remote_eof = false;
+    let mut sock_write_closed = false;
 
     while !(remote_eof && tty_out.is_empty()) {
         let mut fds = build_attach_pollfds(
-            stdin_fd,
+            if sock_write_closed { -1 } else { stdin_fd },
             sock_fd,
             stdout_fd,
             signals.read_fd(),
@@ -646,10 +678,15 @@ fn run_tty_attach_loop_fds(
         if fds[3].revents & libc::POLLIN != 0 {
             let (resize, terminate) = signals.drain();
             if terminate {
-                queue_and_flush_eof(stream, &mut sock_out);
+                if !sock_write_closed {
+                    queue_and_flush_eof(stream, &mut sock_out);
+                }
                 break;
             }
-            if resize && let Ok((cols, rows)) = require_tty_winsize(stdin_fd) {
+            if resize
+                && !sock_write_closed
+                && let Ok((cols, rows)) = require_tty_winsize(stdin_fd)
+            {
                 let mut payload = [0u8; 4];
                 payload[0..2].copy_from_slice(&cols.to_be_bytes());
                 payload[2..4].copy_from_slice(&rows.to_be_bytes());
@@ -666,9 +703,12 @@ fn run_tty_attach_loop_fds(
             && fds[1].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0
             && !flush_nonblocking_sock(stream, &mut sock_out)
         {
-            break;
+            sock_write_closed = true;
+            sock_out.clear();
         }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if !sock_write_closed
+            && fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
             if fds[0].events == 0 {
                 queue_and_flush_eof(stream, &mut sock_out);
                 break;
@@ -690,26 +730,10 @@ fn run_tty_attach_loop_fds(
         if (fds[1].events & libc::POLLIN) != 0
             && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
         {
-            match stream.read(&mut in_buf) {
-                Ok(0) => remote_eof = true,
-                Ok(n) => {
-                    sock_in.extend_from_slice(&in_buf[..n]);
-                    match decode_frames(&mut sock_in, |tag, payload| {
-                        if tag == PTY_BRIDGE_TAG_DATA {
-                            tty_out.extend_from_slice(payload);
-                        }
-                    }) {
-                        Ok(true) => remote_eof = true,
-                        Ok(false) => {}
-                        Err(_) => break,
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => break,
+            match read_attach_socket(stream, &mut in_buf, &mut sock_in, &mut tty_out) {
+                Ok(true) => remote_eof = true,
+                Ok(false) => {}
+                Err(()) => break,
             }
         }
     }
