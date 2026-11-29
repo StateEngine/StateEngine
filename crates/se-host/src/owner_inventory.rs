@@ -141,15 +141,7 @@ fn check_pending_owner(
         if mode == OwnerInventoryMode::ReadOnly {
             return classify_live_pending_readonly(checkpoint, state, identity);
         }
-        return Err(se_types::ErrorBody::new(se_types::Detail::StateConflict(
-            se_types::details::StateConflict {
-                subject: "native launch custody".into(),
-                reason: "The original host is still alive and launch custody has not finished publication or retirement; owner admission remains withheld.".into(),
-                next_step: "Wait one second, then retry the same command with its original request key. If this persists, inspect the original host; do not delete custody records.".into(),
-            },
-        ))
-        .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))
-        .into());
+        return Err(live_pending_conflict());
     }
     let owner_gone = match &observed {
         se_proc::ProcessRead::Absent { .. } | se_proc::ProcessRead::ExitedRecord { .. } => true,
@@ -180,6 +172,18 @@ fn check_pending_owner(
     }
 }
 
+fn live_pending_conflict() -> se_types::SeError {
+    se_types::ErrorBody::new(se_types::Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: "native launch custody".into(),
+            reason: "The original host is still alive and launch custody has not finished publication or retirement; owner admission remains withheld.".into(),
+            next_step: "Wait one second, then retry the same command with its original request key. If this persists, inspect the original host; do not delete custody records.".into(),
+        },
+    ))
+    .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))
+    .into()
+}
+
 fn classify_live_pending_readonly(
     checkpoint: &se_proc::Checkpoint,
     state: ProcessState,
@@ -199,16 +203,20 @@ fn classify_live_pending_readonly(
             }
         }
         CheckpointKind::Scope(scope) => {
-            if state == ProcessState::Starting
-                && matches!(identity.instance, RecordedIdentity::Absent { .. })
-                && containment_matches_scope(&scope.scope, scope.guarantee, &identity.containment)
+            if state != ProcessState::Starting
+                || !matches!(identity.instance, RecordedIdentity::Absent { .. })
+                || !containment_matches_scope(&scope.scope, scope.guarantee, &identity.containment)
             {
-                Ok(PendingOwnerDecision::SkipLivePendingReadOnly)
-            } else {
-                Err(unreadable(
+                return Err(unreadable(
                     "pending scope custody differs from the protected process index",
-                ))
+                ));
             }
+            // Windows spawns runnable children atomically inside the Job object
+            // without a separate CheckpointKind::Root; never skip a live Job scope.
+            if matches!(scope.scope, se_proc::ScopeIdentity::WindowsJob { .. }) {
+                return Err(live_pending_conflict());
+            }
+            Ok(PendingOwnerDecision::SkipLivePendingReadOnly)
         }
         CheckpointKind::Root(root) => {
             if state != ProcessState::Starting
@@ -521,4 +529,82 @@ pub(crate) fn verify_owner_peer(
         )));
     }
     Ok(decoded.has_live_pending_custody)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn live_windows_job_scope_never_skips_in_readonly_mode() -> Result<()> {
+        let lifecycle = se_proc::LifecycleId::from_parts(1_700_000_000_001, [9; 10])
+            .map_err(|e| unreadable(&e.to_string()))?;
+        let agent = se_types::AgentId::from_parts(1_700_000_000_002, [8; 10])?;
+        let host = se_proc::HostInstanceId([7; 16]);
+        let owner = se_proc::ProcessIdentity {
+            machine: se_types::MachineId::new("machine-win")?,
+            pid: se_proc::ProcessId(4242),
+            boot: se_proc::BootIdentity::WindowsAbsoluteCreationClock,
+            start: se_proc::StartIdentity::Windows {
+                creation_filetime: 1,
+            },
+            image: std::path::PathBuf::from(r"C:\Program Files\se\se.exe"),
+        };
+        let reservation = se_proc::LaunchReservation {
+            format_version: 1,
+            lifecycle: lifecycle.clone(),
+            host,
+            owner,
+            generation: se_proc::GenerationId::new(1).map_err(|e| unreadable(&e.to_string()))?,
+            scope_nonce: [5; 16],
+            parent: se_proc::ReservationParent::Windows,
+            created_at_unix_ns: 1,
+        };
+        let checkpoint = se_proc::Checkpoint {
+            format_version: 1,
+            lifecycle: lifecycle.clone(),
+            principal: CheckpointPrincipal::Agent(agent.clone()),
+            session: None,
+            root_identity: RootPublication::Unpublished,
+            checkpoint: CheckpointKind::Scope(se_proc::ScopeCheckpoint {
+                reservation,
+                parent: se_proc::ReservationParent::Windows,
+                scope: se_proc::ScopeIdentity::WindowsJob {
+                    host,
+                    name: r"Local\se-job-test".into(),
+                    persistent: false,
+                },
+                guarantee: se_proc::ContainmentGuarantee::KernelScope {
+                    explicit_breakaway: false,
+                },
+            }),
+        };
+        let identity = se_store::ProcessIdentityRecord {
+            record: lifecycle,
+            principal: Actor::Agent(agent),
+            session: None,
+            root_identity: RootIdentityState::Unpublished,
+            instance: RecordedIdentity::Absent {
+                reason: "not published yet".into(),
+            },
+            custody: se_store::NativeCustody {
+                format_version: 1,
+                record: Vec::new(),
+            },
+            containment: ContainmentFact::Contained {
+                kind: se_store::ContainmentKind::Job,
+                observed_at_us: 1,
+            },
+        };
+        let err = classify_live_pending_readonly(&checkpoint, ProcessState::Starting, &identity)
+            .err()
+            .ok_or_else(|| unreadable("live WindowsJob scope unexpectedly skipped"))?;
+        assert_eq!(err.body.code(), se_types::Code::StateConflict);
+        assert_eq!(
+            err.body.retry(),
+            &se_types::Retry::After(Duration::from_secs(1))
+        );
+        Ok(())
+    }
 }
