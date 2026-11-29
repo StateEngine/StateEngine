@@ -609,12 +609,10 @@ impl AdapterBinding for Arc<Binding> {
             ..Default::default()
         };
         match self.state.lock() {
-            Ok(state) => {
+            Ok(mut state) => {
                 observed.idle = state.failure.is_none().then(|| state.active_turn.is_none());
-                observed.failure = state
-                    .failure
-                    .clone()
-                    .or_else(|| state.capture_overflow.clone());
+                observed.failure = state.failure.clone();
+                observed.capture_failure = state.capture_overflow.take();
             }
             Err(_) => observed.failure = Some(poisoned().body),
         }

@@ -103,8 +103,6 @@ impl LaunchCoordinator {
         if let Err(error) = &result {
             self.report_capture_failure(work, error).await?;
             work.capture_failure = Some(error.body.clone());
-        } else {
-            work.capture_failure = None;
         }
         result
     }
@@ -208,6 +206,12 @@ impl LaunchCoordinator {
         let result = if (work.process_retired || work.native_already_reconciled)
             && work.last_witness.is_some()
         {
+            if work.meta.provider == se_store::Provider::Codex
+                && let Some(binding) = &work.binding
+                && let Some(failure) = binding.observe(true).capture_failure
+            {
+                self.report_capture_failure(work, &failure).await?;
+            }
             capture
                 .catch_up_final(
                     admission.clone(),
@@ -234,18 +238,14 @@ impl LaunchCoordinator {
             ));
         };
         if let Some(failure) = output.value.failure {
-            return Err(se_types::SeError {
-                body: failure,
-                cause: None,
-            });
+            return Err(failure.into());
         }
         match output.value.captured {
             Read::Present { value } => work.last_capture = Some(value),
             Read::Absent { .. } => {}
-            Read::Unreadable { reason, .. } => {
+            Read::Unreadable { reason, .. } | Read::Unknown { what: reason } => {
                 return Err(error("final transcript capture", reason));
             }
-            Read::Unknown { what } => return Err(error("final transcript capture", what)),
         }
         if work.meta.provider == se_store::Provider::Codex {
             self.acknowledge_codex_capture(work, deadline).await?;

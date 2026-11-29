@@ -32,7 +32,7 @@ pub(super) struct State {
     pub completed: VecDeque<String>,
     pub canonical: VecDeque<Value>,
     pub canonical_bytes: usize,
-    pub capture_overflow: Option<se_types::ErrorBody>,
+    pub capture_overflow: Option<SeError>,
     pub failure: Option<se_types::ErrorBody>,
 }
 #[derive(Default)]
@@ -165,7 +165,8 @@ impl State {
             }
             // Keep the prefix for acknowledgement and service RPC; native
             // capture reads the remainder from the pinned rollout.
-            self.capture_overflow = Some(failure.body);
+            self.capture = false;
+            self.capture_overflow = Some(failure);
             return Ok(());
         }
         self.canonical_bytes += size;
@@ -293,7 +294,7 @@ impl State {
                 return Ok(false);
             }
         }
-        if state.capture && state.capture_overflow.is_none() && method != "turn/started" {
+        if state.capture && method != "turn/started" {
             state.retain(json!({"method":method,"params":params}))?;
         }
         Ok(true)
@@ -354,7 +355,7 @@ impl State {
             _ => {
                 return Err(SeError::invalid(
                     "Codex turn completion",
-                    "a terminal status",
+                    "an actual terminal provider status",
                 ));
             }
         };

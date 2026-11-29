@@ -228,11 +228,11 @@ pub fn decode(
                 length: bytes.len() as u64,
             };
             Ok(Some(Completed {
-                vendor: format!(
-                    "{}compact/{}/codex/{}",
-                    se_store::TRANSCRIPT_EVENT_PREFIX,
-                    notice.position.offset,
-                    se_types::hex_lower(incarnation),
+                vendor: se_store::transcript_notice_identity(
+                    "compact",
+                    line_offset,
+                    "codex",
+                    incarnation,
                 ),
                 role: se_store::Role::System,
                 text: notice.body()?,
