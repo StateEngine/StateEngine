@@ -111,14 +111,7 @@ impl LaunchCoordinator {
             return Pass::RetrySoon(state.wake.clone());
         }
         let capability_retry_at = self.maintain_secode_capability(&state, &deadline).await;
-        let observation_retry_at =
-            if let Err(error) = self.report_codex_capture_overflow(&state).await {
-                state.cleanup_failure = Some(error.body);
-                Some(tokio::time::Instant::now() + Duration::from_secs(1))
-            } else {
-                self.maintain_capture(job, &mut state, &mut deadline).await;
-                None
-            };
+        let observation_retry_at = self.maintain_capture(job, &mut state, &mut deadline).await;
         // Capture and mail each have a bounded maintenance window.
         // Release between them so an already queued stop acquires the
         // agent before another window starts; accepted work is joined.
@@ -230,7 +223,16 @@ impl LaunchCoordinator {
     }
     /// Folds the binding's latest observation into this pass, then runs one
     /// capture window when a hook retry or native completion is pending.
-    async fn maintain_capture(&self, job: &Job, state: &mut owned::Work, deadline: &mut Deadline) {
+    async fn maintain_capture(
+        &self,
+        job: &Job,
+        state: &mut owned::Work,
+        deadline: &mut Deadline,
+    ) -> Option<tokio::time::Instant> {
+        if let Err(error) = self.report_codex_capture_overflow(state).await {
+            state.cleanup_failure = Some(error.body);
+            return Some(tokio::time::Instant::now() + Duration::from_secs(1));
+        }
         let mut capture_pending = job.capture_pending.swap(false, Ordering::AcqRel);
         if let Some(binding) = &state.binding {
             let observed = binding.observe(state.meta.capture);
@@ -262,6 +264,7 @@ impl LaunchCoordinator {
                 state.cleanup_failure = Some(error.body);
             }
         }
+        None
     }
     /// Single shared owned-scope stop + finish teardown helper used by both
     /// one-shot completion and attended PTY viewer disconnect.
