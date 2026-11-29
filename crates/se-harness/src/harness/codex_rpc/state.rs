@@ -32,7 +32,7 @@ pub(super) struct State {
     pub completed: VecDeque<String>,
     pub canonical: VecDeque<Value>,
     pub canonical_bytes: usize,
-    pub capture_overflow: Option<SeError>,
+    pub(super) capture_overflow: Option<se_types::ErrorBody>,
     pub failure: Option<se_types::ErrorBody>,
 }
 #[derive(Default)]
@@ -93,6 +93,18 @@ impl Binding {
             return Err(error.clone().into());
         }
         Ok(state.active_turn.clone())
+    }
+    pub fn capture_overflow(&self) -> Result<Option<se_types::ErrorBody>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| poisoned())?
+            .capture_overflow
+            .clone())
+    }
+    pub fn acknowledge_capture_overflow(&self) -> Result<()> {
+        self.state.lock().map_err(|_| poisoned())?.capture_overflow = None;
+        Ok(())
     }
     /// Retained source bytes only, including after EOF or a failed transport.
     /// Final capture must independently prove them against the pinned rollout
@@ -166,7 +178,7 @@ impl State {
             // Keep the prefix for acknowledgement and service RPC; native
             // capture reads the remainder from the pinned rollout.
             self.capture = false;
-            self.capture_overflow = Some(failure);
+            self.capture_overflow = Some(failure.body);
             return Ok(());
         }
         self.canonical_bytes += size;

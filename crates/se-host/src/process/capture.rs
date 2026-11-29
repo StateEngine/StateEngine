@@ -99,6 +99,7 @@ impl LaunchCoordinator {
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
         work.capture_failure = None;
+        self.report_codex_capture_overflow(work).await?;
         let result = self.capture_progress_inner(work, deadline, capture).await;
         if let Err(error) = &result {
             self.report_capture_failure(work, error).await?;
@@ -206,12 +207,6 @@ impl LaunchCoordinator {
         let result = if (work.process_retired || work.native_already_reconciled)
             && work.last_witness.is_some()
         {
-            if work.meta.provider == se_store::Provider::Codex
-                && let Some(binding) = &work.binding
-                && let Some(failure) = binding.observe(true).capture_failure
-            {
-                self.report_capture_failure(work, &failure).await?;
-            }
             capture
                 .catch_up_final(
                     admission.clone(),

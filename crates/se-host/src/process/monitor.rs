@@ -111,7 +111,14 @@ impl LaunchCoordinator {
             return Pass::RetrySoon(state.wake.clone());
         }
         let capability_retry_at = self.maintain_secode_capability(&state, &deadline).await;
-        self.maintain_capture(job, &mut state, &mut deadline).await;
+        let observation_retry_at =
+            if let Err(error) = self.report_codex_capture_overflow(&state).await {
+                state.cleanup_failure = Some(error.body);
+                Some(tokio::time::Instant::now() + Duration::from_secs(1))
+            } else {
+                self.maintain_capture(job, &mut state, &mut deadline).await;
+                None
+            };
         // Capture and mail each have a bounded maintenance window.
         // Release between them so an already queued stop acquires the
         // agent before another window starts; accepted work is joined.
@@ -159,7 +166,7 @@ impl LaunchCoordinator {
                 let nudge_at = self.nudge(&mut state, job, &deadline).await;
                 Pass::Wait {
                     wake: state.wake.clone(),
-                    observation_retry_at: None,
+                    observation_retry_at,
                     capability_retry_at,
                     pace_at,
                     nudge_at,
