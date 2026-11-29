@@ -22,6 +22,7 @@ impl AdmissionContext {
                 override_authority,
                 grant,
                 presence,
+                OwnerInventoryMode::Strict,
             )?;
             if requires_terminal {
                 crate::remote::auth::VerifiedLocalOwner::from_native(&admission, &terminal)

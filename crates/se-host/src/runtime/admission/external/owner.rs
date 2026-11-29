@@ -35,8 +35,15 @@ impl AdmissionContext {
         project: Option<ProjectId>,
         agent: Option<String>,
     ) -> Result<(ProjectId, AgentId)> {
-        let (admission, _) =
-            self.caller(phase, peer, connection, override_authority, grant, presence)?;
+        let (admission, _) = self.caller(
+            phase,
+            peer,
+            connection,
+            override_authority,
+            grant,
+            presence,
+            OwnerInventoryMode::Strict,
+        )?;
         if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
             return Err(SeError::new(se_types::Detail::OwnerRequired(
                 se_types::details::OwnerRequired { op: op.into() },
@@ -83,7 +90,15 @@ impl AdmissionContext {
                 "an owner-authenticated native terminal connection without per-call overrides",
             ));
         }
-        let (admission, _terminal) = self.caller(phase, peer, connection, None, grant, presence)?;
+        let (admission, _terminal) = self.caller(
+            phase,
+            peer,
+            connection,
+            None,
+            grant,
+            presence,
+            OwnerInventoryMode::Strict,
+        )?;
         if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
             return Err(SeError::new(se_types::Detail::OwnerRequired(
                 se_types::details::OwnerRequired { op: op.into() },

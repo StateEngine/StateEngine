@@ -102,6 +102,7 @@ pub(crate) fn admit_subscribe(
                     override_authority,
                     grant,
                     presence,
+                    crate::OwnerInventoryMode::ReadOnly,
                 )?;
                 let Actor::Human(human) = admission.actor else {
                     return Err(SeError::invalid(

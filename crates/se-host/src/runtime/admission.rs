@@ -6,8 +6,8 @@ use super::{
     *,
 };
 use crate::{
-    HandshakeInput, PeerProof, PendingIpcHandshake, PresentedAuthority, RawOperation,
-    client::presence::OwnerPresence, decode_owner_inventory,
+    HandshakeInput, OwnerInventoryMode, PeerProof, PendingIpcHandshake, PresentedAuthority,
+    RawOperation, client::presence::OwnerPresence,
 };
 use se_core::{
     admission::HumanTerminal,
@@ -163,7 +163,7 @@ impl AdmissionContext {
             match pending.input() {
                 HandshakeInput::Call(hello) => match &hello.authority {
                     PresentedAuthority::OwnerProof { .. } => {
-                        self.owner_handshake(&mut phase, pending)
+                        self.owner_handshake(&mut phase, pending, OwnerInventoryMode::ReadOnly)
                     }
                     PresentedAuthority::Session(secret) => {
                         self.session(&phase, secret)?;
@@ -185,7 +185,9 @@ impl AdmissionContext {
                         "the dedicated prepared launch-activation route",
                     )),
                 },
-                HandshakeInput::Stop(_) => self.owner_handshake(&mut phase, pending),
+                HandshakeInput::Stop(_) => {
+                    self.owner_handshake(&mut phase, pending, OwnerInventoryMode::Strict)
+                }
                 HandshakeInput::Rebind(_) => Err(SeError::invalid(
                     "rebind",
                     "the dedicated native restart route",
@@ -198,8 +200,9 @@ impl AdmissionContext {
         &self,
         phase: &mut se_store::ReadPhase,
         pending: &mut PendingIpcHandshake,
+        mode: OwnerInventoryMode,
     ) -> Result<ConnectionGrant> {
-        self.owner_peer(phase, pending.peer())?;
+        self.owner_peer(phase, pending.peer(), mode)?;
         let key = self.machine_key()?;
         pending.verify_owner_mac(&key)?;
         Ok(ConnectionGrant {
@@ -211,6 +214,7 @@ impl AdmissionContext {
     }
     /// One native caller check shared by ordinary operations and the closed
     /// remote Owner controls. The latter still require actual human presence.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn caller(
         &self,
         phase: &mut se_store::ReadPhase,
@@ -219,6 +223,7 @@ impl AdmissionContext {
         override_authority: Option<&PresentedAuthority>,
         grant: &ConnectionGrant,
         presence: Option<&crate::client::presence::OwnerPresence>,
+        owner_mode: OwnerInventoryMode,
     ) -> Result<(Admission, HumanTerminal)> {
         if let Some(res) = self.external_caller(phase, peer, connection, override_authority) {
             return res;
@@ -266,27 +271,34 @@ impl AdmissionContext {
                     }
                     // This rechecks current owner/ancestry against a complete
                     // protected inventory for every request, not just connect.
-                    self.owner_peer(phase, peer)?;
+                    let has_live_pending = self.owner_peer(phase, peer, owner_mode)?;
                     let peer_owner = match peer.native().principal() {
                         se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
                         se_proc::native_ipc::IpcPrincipal::Windows { sid } => sid.clone(),
                     };
                     // Raw Owner IPC callers without CLI presence are still verified by
-                    // `self.owner_peer(phase, peer)?` above and receive `HumanTerminal::Refused`
+                    // `self.owner_peer` above and receive `HumanTerminal::Refused`
                     // below, so `human_only` ops always fail closed when `presence` is absent.
                     if presence.is_some() {
                         OwnerPresence::require_owner_cli(presence, peer, "owner IPC")?;
                     }
-                    let terminal = match presence {
-                        Some(observed) if observed.passes(&peer_owner) => {
-                            HumanTerminal::OutsideAgentTree
+                    let terminal = if has_live_pending {
+                        HumanTerminal::Refused {
+                            reason: "native launch custody is pending publication; human-terminal operations remain withheld".into(),
                         }
-                        Some(observed) => HumanTerminal::Refused {
-                            reason: observed.refusal_reason(&peer_owner),
-                        },
-                        None => HumanTerminal::Refused {
-                            reason: "the native CLI's human-presence observation is absent".into(),
-                        },
+                    } else {
+                        match presence {
+                            Some(observed) if observed.passes(&peer_owner) => {
+                                HumanTerminal::OutsideAgentTree
+                            }
+                            Some(observed) => HumanTerminal::Refused {
+                                reason: observed.refusal_reason(&peer_owner),
+                            },
+                            None => HumanTerminal::Refused {
+                                reason: "the native CLI's human-presence observation is absent"
+                                    .into(),
+                            },
+                        }
                     };
                     (
                         Admission {
@@ -358,6 +370,11 @@ impl AdmissionContext {
             if let Some(selection) = &selections {
                 selection.validate()?;
             }
+            let owner_mode = if se_core::admission::allows_live_pending_custody(operation.meta()) {
+                OwnerInventoryMode::ReadOnly
+            } else {
+                OwnerInventoryMode::Strict
+            };
             let (mut admission, terminal) = self.caller(
                 &mut phase,
                 peer,
@@ -365,6 +382,7 @@ impl AdmissionContext {
                 override_authority,
                 grant,
                 metadata.presence.as_ref(),
+                owner_mode,
             )?;
             self.apply_selections(
                 &mut admission,
@@ -686,67 +704,17 @@ impl AdmissionContext {
         }
         se_types::Secret::new(std::mem::take(&mut *bytes))
     }
-    fn owner_peer(&self, phase: &mut se_store::ReadPhase, peer: &PeerProof) -> Result<()> {
-        // This finite auth phase deliberately retains its SQL pin through the
-        // protected readback and bounded native ancestry observation below.
-        // machine_key likewise reads a protected file before the phase closes;
-        // none of these synchronous reads submits a write or awaits the network.
+    fn owner_peer(
+        &self,
+        phase: &mut se_store::ReadPhase,
+        peer: &PeerProof,
+        mode: OwnerInventoryMode,
+    ) -> Result<bool> {
         let lease = self.lease()?;
         let inventory = phase
             .owner_guard(lease.files(), owner_budget()?)
             .map_err(|e| store_error(&e))?;
-        if inventory.owners.as_slice() != [self.owner.clone()] {
-            return Err(SeError::invalid(
-                "host owner",
-                "the same current protected store owner",
-            ));
-        }
-        let records = decode_owner_inventory(&inventory)?;
-        let native = peer.native();
-        let start = crate::host_process::proc_start(native.started());
-        let observed = se_proc::observe_owner(
-            se_proc::OwnerTarget::Process {
-                pid: se_proc::ProcessId(native.pid()),
-                start: &start,
-            },
-            &records,
-        )
-        .map_err(|e| se_core::scope::unreadable("native IPC peer ancestry", &e.to_string()))?;
-        let owner = match observed.owner() {
-            se_proc::NativeOwner::Unix {
-                real_uid,
-                effective_uid,
-            } if real_uid == effective_uid => effective_uid.to_string(),
-            se_proc::NativeOwner::Windows { sid } => sid.clone(),
-            _ => {
-                return Err(SeError::invalid(
-                    "native peer owner",
-                    "matching real and effective OS users",
-                ));
-            }
-        };
-        let expected = match native.principal() {
-            se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
-            se_proc::native_ipc::IpcPrincipal::Windows { sid } => sid.clone(),
-        };
-        if owner != expected {
-            return Err(SeError::new(se_types::Detail::OsUserMismatch(
-                se_types::details::OsUserMismatch {
-                    expected,
-                    actual: owner,
-                },
-            )));
-        }
-        if !observed.agent_trees().is_empty() {
-            return Err(SeError::new(se_types::Detail::OwnerRequired(
-                se_types::details::OwnerRequired {
-                    op: "IPC owner".into(),
-                },
-            )));
-        }
-        // Only peer OS identity and native ancestry were observed here. Local
-        // CLI provenance checks ambient markers; host flags are never peer facts.
-        Ok(())
+        crate::owner_inventory::verify_owner_peer(&inventory, &self.owner, peer, mode)
     }
 
     pub(crate) fn check_generation(&self, phase: &se_store::ReadPhase) -> Result<()> {

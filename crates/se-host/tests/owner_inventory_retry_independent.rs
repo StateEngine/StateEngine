@@ -229,3 +229,88 @@ fn changed_owner_image_admits_c1_without_consuming_custody() -> Check {
     assert_eq!(inventory.processes[0].identity.custody.record, custody);
     Ok(())
 }
+
+fn scope_inventory(
+    owner: ProcessIdentity,
+) -> Result<(Fixture, OwnerGuardInventory), Box<dyn std::error::Error>> {
+    let (f, mut inv) = inventory(owner.clone())?;
+    let lifecycle = inv.processes[0].identity.record.clone();
+    let reservation = LaunchReservation {
+        format_version: 1,
+        lifecycle: lifecycle.clone(),
+        host: HostInstanceId([31; 16]),
+        owner,
+        generation: GenerationId::new(1)?,
+        scope_nonce: [37; 16],
+        parent: ReservationParent::LinuxTracked,
+        created_at_unix_ns: 1,
+    };
+    let checkpoint = Checkpoint {
+        format_version: 1,
+        lifecycle,
+        principal: CheckpointPrincipal::Agent(f.a.clone()),
+        session: None,
+        root_identity: RootPublication::Unpublished,
+        checkpoint: CheckpointKind::Scope(ScopeCheckpoint {
+            reservation,
+            parent: ReservationParent::LinuxTracked,
+            scope: ScopeIdentity::LinuxPrepared { nonce: [37; 16] },
+            guarantee: ContainmentGuarantee::Uncontained {
+                reason: UncontainedReason::NoDelegation,
+            },
+        }),
+    };
+    inv.processes[0].state = ProcessState::Starting;
+    inv.processes[0].identity.root_identity = RootIdentityState::Unpublished;
+    inv.processes[0].identity.custody.record = encode_checkpoint(&checkpoint)?;
+    Ok((f, inv))
+}
+
+#[test]
+fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead_host_checks()
+-> Check {
+    use se_host::{OwnerInventoryMode, decode_owner_inventory_with_mode};
+
+    // 1. Live host with pending Starting Scope checkpoint:
+    //    Strict still refuses with retryable StateConflict; ReadOnly succeeds and
+    //    flags has_live_pending_custody so human-terminal presence stays withheld.
+    let (_f, live_scope) = scope_inventory(owner()?)?;
+    let strict_err = decode_owner_inventory_with_mode(&live_scope, OwnerInventoryMode::Strict)
+        .err()
+        .ok_or("Strict mode unexpectedly admitted live pending Scope")?;
+    assert_eq!(strict_err.body.code(), Code::StateConflict);
+    assert_eq!(
+        strict_err.body.retry(),
+        &Retry::After(Duration::from_secs(1))
+    );
+
+    let readonly = decode_owner_inventory_with_mode(&live_scope, OwnerInventoryMode::ReadOnly)?;
+    assert!(readonly.has_live_pending_custody);
+    assert!(readonly.records.is_empty());
+
+    // 2. Dead host with unpublished Starting Scope checkpoint:
+    //    Cross-host crash/recovery custody MUST still refuse even in ReadOnly mode.
+    let mut dead_owner = owner()?;
+    let StartIdentity::Linux { start_ticks } = &mut dead_owner.start else {
+        return Err("native Linux owner required".into());
+    };
+    *start_ticks = start_ticks
+        .checked_sub(1)
+        .ok_or("earlier native birth required")?;
+    let (_f2, dead_scope) = scope_inventory(dead_owner)?;
+    let dead_err = decode_owner_inventory_with_mode(&dead_scope, OwnerInventoryMode::ReadOnly)
+        .err()
+        .ok_or("ReadOnly mode unexpectedly admitted dead-host unpublished Scope")?;
+    assert_eq!(dead_err.body.code(), Code::SourceUnreadable);
+    assert_eq!(dead_err.body.retry(), &Retry::Never);
+
+    // 3. Corrupt custody MUST still refuse even in ReadOnly mode.
+    let mut corrupt = live_scope;
+    corrupt.processes[0].identity.custody.record = b"{broken".to_vec();
+    let corrupt_err = decode_owner_inventory_with_mode(&corrupt, OwnerInventoryMode::ReadOnly)
+        .err()
+        .ok_or("ReadOnly mode unexpectedly admitted corrupt custody")?;
+    assert_eq!(corrupt_err.body.code(), Code::SourceUnreadable);
+    assert_eq!(corrupt_err.body.retry(), &Retry::Never);
+    Ok(())
+}

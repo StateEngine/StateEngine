@@ -9,16 +9,54 @@ use se_store::{
 };
 use se_types::Result;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerInventoryMode {
+    /// Strict custody check: live-host pending launch custody refuses with
+    /// retryable `StateConflict("native launch custody")`.
+    Strict,
+    /// Read-only Owner inspection (`Effect::Read` with `HumanPolicy::Never`):
+    /// all published records are still verified and returned for ancestry
+    /// checks, and corrupt, unreadable, or dead-host-unpublished custody still
+    /// refuses; only an in-flight `Reservation` / `Scope` / `Root` owned by a
+    /// verified live host is tolerated without blocking read-only inspection.
+    ReadOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedOwnerInventory {
+    pub records: Vec<ProcessRecord>,
+    pub has_live_pending_custody: bool,
+}
+
+enum PendingOwnerDecision {
+    Continue,
+    SkipDeadReservation,
+    SkipLivePendingReadOnly,
+}
+
 pub fn decode_owner_inventory(inventory: &OwnerGuardInventory) -> Result<Vec<ProcessRecord>> {
+    Ok(decode_owner_inventory_with_mode(inventory, OwnerInventoryMode::Strict)?.records)
+}
+
+pub fn decode_owner_inventory_with_mode(
+    inventory: &OwnerGuardInventory,
+    mode: OwnerInventoryMode,
+) -> Result<DecodedOwnerInventory> {
     let mut records = Vec::with_capacity(inventory.processes.len());
+    let mut has_live_pending_custody = false;
     for entry in &inventory.processes {
         let identity = &entry.identity;
         let checkpoint =
             se_proc::decode_checkpoint(identity.custody.format_version, &identity.custody.record)
                 .map_err(|error| unreadable(&error.to_string()))?;
         verify_checkpoint_header(&checkpoint, identity)?;
-        if check_pending_owner(&checkpoint, entry.state, identity)? {
-            continue;
+        match check_pending_owner(&checkpoint, entry.state, identity, mode)? {
+            PendingOwnerDecision::Continue => {}
+            PendingOwnerDecision::SkipDeadReservation => continue,
+            PendingOwnerDecision::SkipLivePendingReadOnly => {
+                has_live_pending_custody = true;
+                continue;
+            }
         }
         #[cfg(windows)]
         if check_windows_prepared_job(&checkpoint, entry.state, identity)? {
@@ -39,7 +77,10 @@ pub fn decode_owner_inventory(inventory: &OwnerGuardInventory) -> Result<Vec<Pro
         // by that label or by PID-only discovery here.
         records.push(record.clone());
     }
-    Ok(records)
+    Ok(DecodedOwnerInventory {
+        records,
+        has_live_pending_custody,
+    })
 }
 fn verify_checkpoint_header(
     checkpoint: &se_proc::Checkpoint,
@@ -74,7 +115,8 @@ fn check_pending_owner(
     checkpoint: &se_proc::Checkpoint,
     state: ProcessState,
     identity: &se_store::ProcessIdentityRecord,
-) -> Result<bool> {
+    mode: OwnerInventoryMode,
+) -> Result<PendingOwnerDecision> {
     let pending_owner = match &checkpoint.checkpoint {
         CheckpointKind::Reservation(value) => Some(&value.owner),
         CheckpointKind::Scope(value) => Some(&value.reservation.owner),
@@ -82,7 +124,7 @@ fn check_pending_owner(
         _ => None,
     };
     let Some(owner) = pending_owner else {
-        return Ok(false);
+        return Ok(PendingOwnerDecision::Continue);
     };
     let observed = se_proc::read_process(owner.machine.clone(), owner.pid)
         .map_err(|error| unreadable(&format!("{error:?}")))?;
@@ -90,6 +132,9 @@ fn check_pending_owner(
         if value.identity == *owner
             && matches!(value.state, se_proc::NativeState::Running | se_proc::NativeState::Stopped))
     {
+        if mode == OwnerInventoryMode::ReadOnly {
+            return Ok(PendingOwnerDecision::SkipLivePendingReadOnly);
+        }
         return Err(se_types::ErrorBody::new(se_types::Detail::StateConflict(
             se_types::details::StateConflict {
                 subject: "native launch custody".into(),
@@ -117,11 +162,16 @@ fn check_pending_owner(
     // A different native birth or executable is not the original
     // owner. This grants no signal rights over that successor;
     // scope/root custody and unreadable observations still refuse.
-    Ok(owner_gone
+    if owner_gone
         && matches!(checkpoint.checkpoint, CheckpointKind::Reservation(_))
         && state == ProcessState::Reserved
         && matches!(identity.instance, RecordedIdentity::Absent { .. })
-        && matches!(identity.containment, ContainmentFact::NotLaunched))
+        && matches!(identity.containment, ContainmentFact::NotLaunched)
+    {
+        Ok(PendingOwnerDecision::SkipDeadReservation)
+    } else {
+        Ok(PendingOwnerDecision::Continue)
+    }
 }
 #[cfg(windows)]
 fn check_windows_prepared_job(
@@ -242,4 +292,63 @@ fn state_matches(native: LifecycleState, stored: ProcessState) -> bool {
 }
 fn unreadable(reason: &str) -> se_types::SeError {
     se_core::scope::unreadable("protected native custody inventory", reason)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn verify_owner_peer(
+    inventory: &OwnerGuardInventory,
+    expected_owner: &se_types::HumanId,
+    peer: &crate::PeerProof,
+    mode: OwnerInventoryMode,
+) -> Result<bool> {
+    if inventory.owners.as_slice() != [expected_owner.clone()] {
+        return Err(se_types::SeError::invalid(
+            "host owner",
+            "the same current protected store owner",
+        ));
+    }
+    let decoded = decode_owner_inventory_with_mode(inventory, mode)?;
+    let native = peer.native();
+    let start = crate::host_process::proc_start(native.started());
+    let observed = se_proc::observe_owner(
+        se_proc::OwnerTarget::Process {
+            pid: se_proc::ProcessId(native.pid()),
+            start: &start,
+        },
+        &decoded.records,
+    )
+    .map_err(|e| se_core::scope::unreadable("native IPC peer ancestry", &e.to_string()))?;
+    let owner = match observed.owner() {
+        se_proc::NativeOwner::Unix {
+            real_uid,
+            effective_uid,
+        } if real_uid == effective_uid => effective_uid.to_string(),
+        se_proc::NativeOwner::Windows { sid } => sid.clone(),
+        _ => {
+            return Err(se_types::SeError::invalid(
+                "native peer owner",
+                "matching real and effective OS users",
+            ));
+        }
+    };
+    let expected = match native.principal() {
+        se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
+        se_proc::native_ipc::IpcPrincipal::Windows { sid } => sid.clone(),
+    };
+    if owner != expected {
+        return Err(se_types::SeError::new(se_types::Detail::OsUserMismatch(
+            se_types::details::OsUserMismatch {
+                expected,
+                actual: owner,
+            },
+        )));
+    }
+    if !observed.agent_trees().is_empty() {
+        return Err(se_types::SeError::new(se_types::Detail::OwnerRequired(
+            se_types::details::OwnerRequired {
+                op: "IPC owner".into(),
+            },
+        )));
+    }
+    Ok(decoded.has_live_pending_custody)
 }
