@@ -602,7 +602,7 @@ fn build_attach_pollfds(
                 0
             },
         ),
-        p(sock_fd, sock_ev),
+        p(if sock_ev != 0 { sock_fd } else { -1 }, sock_ev),
         p(stdout_fd, if tty_out_len > 0 { libc::POLLOUT } else { 0 }),
         p(sig_fd, libc::POLLIN),
     ]
@@ -687,31 +687,29 @@ fn run_tty_attach_loop_fds(
                 break;
             }
         }
-        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            if (fds[1].events & libc::POLLIN) == 0 {
-                remote_eof = true;
-            } else {
-                match stream.read(&mut in_buf) {
-                    Ok(0) => remote_eof = true,
-                    Ok(n) => {
-                        sock_in.extend_from_slice(&in_buf[..n]);
-                        match decode_frames(&mut sock_in, |tag, payload| {
-                            if tag == PTY_BRIDGE_TAG_DATA {
-                                tty_out.extend_from_slice(payload);
-                            }
-                        }) {
-                            Ok(true) => remote_eof = true,
-                            Ok(false) => {}
-                            Err(_) => break,
+        if (fds[1].events & libc::POLLIN) != 0
+            && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
+            match stream.read(&mut in_buf) {
+                Ok(0) => remote_eof = true,
+                Ok(n) => {
+                    sock_in.extend_from_slice(&in_buf[..n]);
+                    match decode_frames(&mut sock_in, |tag, payload| {
+                        if tag == PTY_BRIDGE_TAG_DATA {
+                            tty_out.extend_from_slice(payload);
                         }
+                    }) {
+                        Ok(true) => remote_eof = true,
+                        Ok(false) => {}
+                        Err(_) => break,
                     }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => break,
                 }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
             }
         }
     }

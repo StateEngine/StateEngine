@@ -84,6 +84,62 @@ fn sigterm_interrupts_attach_loop_under_stdout_backpressure() -> io::Result<()> 
 }
 
 #[test]
+fn attach_loop_drains_socket_tail_after_host_close_under_stdout_backpressure() -> io::Result<()> {
+    let pair = open_pty_pair()?;
+    let slave_fd = pair.slave.as_raw_fd();
+    set_winsize(pair.master.as_raw_fd(), 80, 24)?;
+
+    let mut pipe_fds = [-1i32; 2];
+    // SAFETY: pipe creates two fresh descriptors.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: freshly created owned pipe ends.
+    let mut pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    // SAFETY: freshly created owned pipe ends.
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+
+    let (mut client, mut server) = UnixStream::pair()?;
+    let marker = b"TAIL-MARKER-AFTER-CLOSE";
+    // Push > HIGH_WATER (64 KiB) of DATA frames plus final marker and EOF, then
+    // close the host side immediately so POLLHUP arrives while tty_out is full.
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let block = vec![b'B'; PTY_BRIDGE_MAX_CHUNK];
+        let mut frame = Vec::with_capacity(5 + block.len());
+        for _ in 0..8 {
+            frame.clear();
+            push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, &block);
+            server.write_all(&frame)?;
+        }
+        frame.clear();
+        push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, marker);
+        push_frame(&mut frame, PTY_BRIDGE_TAG_EOF, &[]);
+        server.write_all(&frame)?;
+        drop(server);
+        Ok(())
+    });
+
+    let signals = SignalPipe::install()?;
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+        // Delay briefly so stdout pipe fills and triggers HIGH_WATER backpressure.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let mut out = Vec::new();
+        pipe_read.read_to_end(&mut out)?;
+        Ok(out)
+    });
+
+    run_tty_attach_loop_fds(slave_fd, pipe_write.as_raw_fd(), &mut client, &signals)?;
+    drop(pipe_write);
+    sender
+        .join()
+        .map_err(|_| io::Error::other("sender panicked"))??;
+    let drained = reader
+        .join()
+        .map_err(|_| io::Error::other("reader panicked"))??;
+    assert_eq!(drained.len(), 8 * PTY_BRIDGE_MAX_CHUNK + marker.len());
+    assert!(drained.ends_with(marker));
+    Ok(())
+}
+
+#[test]
 fn read_exact_until_rejects_expired_deadline_with_queued_bytes() -> io::Result<()> {
     let (mut a, mut b) = UnixStream::pair()?;
     a.set_nonblocking(true)?;

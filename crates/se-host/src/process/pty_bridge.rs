@@ -420,26 +420,41 @@ fn drain_sock_out_bounded(
     sock_out: &mut Vec<u8>,
     cancel: &AtomicBool,
     timeout: std::time::Duration,
-) -> bool {
+) -> std::result::Result<(), (usize, &'static str)> {
     let stream_fd = stream.as_raw_fd();
     let deadline = Instant::now() + timeout;
-    while !sock_out.is_empty() && !cancel.load(Ordering::Acquire) {
+    while !sock_out.is_empty() {
+        if cancel.load(Ordering::Acquire) {
+            return Err((sock_out.len(), "bridge cancelled"));
+        }
         if !flush_nonblocking(stream, sock_out) {
-            return false;
+            return Err((sock_out.len(), "viewer socket write failed"));
         }
         if sock_out.is_empty() {
-            return true;
+            return Ok(());
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            return false;
+            return Err((sock_out.len(), "drain deadline elapsed"));
         }
         let wait_ms = rem.as_millis().clamp(1, 50) as i32;
         if se_proc::pty_bridge::poll_writable(stream_fd, wait_ms).is_err() {
-            return false;
+            return Err((sock_out.len(), "viewer socket poll failed"));
         }
     }
-    sock_out.is_empty()
+    Ok(())
+}
+
+fn finish_pty_eof(
+    stream: &mut UnixStream,
+    sock_out: &mut Vec<u8>,
+    cancel: &AtomicBool,
+    timeout: std::time::Duration,
+) {
+    se_proc::pty_bridge::push_frame(sock_out, PTY_BRIDGE_TAG_EOF, &[]);
+    if let Err((remaining, reason)) = drain_sock_out_bounded(stream, sock_out, cancel, timeout) {
+        eprintln!("se-pty-bridge: incomplete output drain ({reason}); {remaining} bytes undrained");
+    }
 }
 
 /// Read available viewer socket bytes and decode framed data/resize/EOF.
@@ -527,13 +542,7 @@ fn pump_loop(
         if pty_in_ready {
             match master.read(&mut read_buf) {
                 Ok(0) => {
-                    se_proc::pty_bridge::push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
-                    let _ = drain_sock_out_bounded(
-                        &mut stream,
-                        &mut sock_out,
-                        cancel,
-                        EOF_DRAIN_TIMEOUT,
-                    );
+                    finish_pty_eof(&mut stream, &mut sock_out, cancel, EOF_DRAIN_TIMEOUT);
                     break;
                 }
                 Ok(n) => {
@@ -549,13 +558,7 @@ fn pump_loop(
                         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
                     ) => {}
                 Err(_) => {
-                    se_proc::pty_bridge::push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
-                    let _ = drain_sock_out_bounded(
-                        &mut stream,
-                        &mut sock_out,
-                        cancel,
-                        EOF_DRAIN_TIMEOUT,
-                    );
+                    finish_pty_eof(&mut stream, &mut sock_out, cancel, EOF_DRAIN_TIMEOUT);
                     break;
                 }
             }
