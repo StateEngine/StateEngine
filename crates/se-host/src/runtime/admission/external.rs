@@ -227,7 +227,7 @@ impl AdmissionContext {
                     se_types::details::CapabilityInvalid {
                         subject: "external seat".into(),
                         reason: "host restarted since this external seat was approved".into(),
-                        next_step: "Reconnect your external bridge (`se mcp --stdio --as <agent>`); an Owner bridge binds again automatically, otherwise approve its new claim with `se external approve <agent>`.".into(),
+                        next_step: "Approve your external bridge's new claim with `se external approve <agent>`, or restart the bridge (`se mcp --stdio --as <agent>`) as the Owner outside every agent tree.".into(),
                     },
                 )));
             }

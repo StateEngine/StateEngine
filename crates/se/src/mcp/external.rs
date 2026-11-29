@@ -32,7 +32,6 @@ struct ExternalSeatSpec {
     agent_id: AgentId,
     agent_name: String,
     cwd: NativePath,
-    require_approval: bool,
 }
 
 struct OpenedClaim {
@@ -115,7 +114,6 @@ impl ExternalBackend {
             agent_id: opened.agent_id,
             agent_name: opened.agent_name,
             cwd,
-            require_approval,
         };
         Ok(Self {
             spec,
@@ -133,19 +131,18 @@ impl ExternalBackend {
 
     /// Clear stale claim/seat state and open a fresh claim for the same
     /// canonical `(ProjectId, AgentId)` without restarting the stdio MCP bridge.
-    /// Self-approves only when the host itself restarted: a seat that ended on
-    /// the same host (an Owner revoke) waits for the Owner to approve again.
-    /// Returns the new capability when bound; otherwise the refusal names the
-    /// pending claim to approve.
+    /// Never self-approves: a running bridge cannot tell an Owner revoke from
+    /// any other ending, so its new claim always waits for the Owner (or for
+    /// the client to restart the bridge). Returns the new capability only if
+    /// the Owner approved it at once; otherwise the refusal names the claim.
     fn reopen_claim(&mut self, previous_reason: &str) -> Result<Arc<Secret>> {
         self.retire_watcher();
-        let host_restarted = endpoint_changed(&self.spec.state_home, &self.endpoint);
         match open_claim(
             &self.spec.state_home,
             Some(self.spec.project_id.clone()),
             self.spec.agent_id.as_str(),
             &self.spec.cwd,
-            self.spec.require_approval || !host_restarted,
+            true,
         ) {
             Ok(opened) => {
                 if opened.project_id != self.spec.project_id
@@ -324,13 +321,13 @@ fn claim_notice(
             "External seat claim {claim} for {agent} ended before its capability arrived ({reason}); the bridge opens a fresh claim on its next call"
         ),
         (CapabilitySnapshot::Pending(_), Some(Err(err))) => format!(
-            "Pending external seat claim {claim} for {agent} (not approved automatically: {err}); approve with: se external approve {agent}"
+            "Pending external seat claim {claim} for {agent} (not approved automatically: {err}); approve with: se external approve {claim}"
         ),
         (CapabilitySnapshot::Pending(_), Some(Ok(()))) => format!(
             "External seat claim {claim} for {agent} was approved; its capability has not arrived yet"
         ),
         (CapabilitySnapshot::Pending(_), None) => format!(
-            "Pending external seat claim {claim} for {agent}; approve with: se external approve {agent}"
+            "Pending external seat claim {claim} for {agent}; approve with: se external approve {claim}"
         ),
     }
 }

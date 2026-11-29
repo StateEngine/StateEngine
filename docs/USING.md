@@ -242,9 +242,9 @@ are not shipped.
   the client through `se mcp --stdio --as NAME`. A bridge you start outside every
   StateEngine-managed agent tree approves its own claim with the same Owner checks as
   `se external approve`, so the seat binds with no manual step, including after the client
-  restarts its bridge or the host restarts. A bridge that is still connected keeps its
-  seat; the new claim then waits. After `se external revoke`, a running bridge's next claim
-  waits for your approval. A bridge inside an agent tree, or one started with `--require-approval`, prints a
+  restarts its bridge. A bridge that is still connected keeps its seat; the new claim then
+  waits. A bridge that stays running never approves itself again: after `se external
+  revoke`, an expiry or a host restart, its next claim waits for your approval. A bridge inside an agent tree, or one started with `--require-approval`, prints a
   pending claim: approve it out of band with Owner authority
   outside any StateEngine-managed agent tree (StateEngine child seats are refused) using
   `se external approve NAME` (the agent's one pending claim) or `se external approve

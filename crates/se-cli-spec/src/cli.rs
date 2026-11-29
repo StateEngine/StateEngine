@@ -280,7 +280,7 @@ fn transport_commands(root: Command) -> Command {
                     .disable_version_flag(true)
                     .disable_help_subcommand(true)
                     .arg(positional("target", 1, true).help(
-                        "Pending claim ID, or the agent name or ID whose one pending claim to approve",
+                        "Pending claim ID, or the agent name or ID whose one pending claim to approve (use the agent ID if its name looks like a claim ID)",
                     )),
             )
             .subcommand(

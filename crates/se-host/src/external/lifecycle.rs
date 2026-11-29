@@ -154,14 +154,9 @@ pub(crate) async fn approve_target(
 ) -> Result<ExternalApproveOutput> {
     let now_us = now_unix_micros()?;
     let registry = &router.execution.external;
-    // An exact claim ID names one claim in any project; the project only
-    // narrows an agent name or ID.
-    let exact = registry
-        .list(None, now_us)?
-        .pending_claims
-        .iter()
-        .any(|claim| claim.claim_id == target);
-    let claim_id = if exact {
+    // A claim-ID-shaped target names exactly that claim in any project and never
+    // falls back to an agent; the project only narrows an agent name or ID.
+    let claim_id = if validate_claim_id(target).is_ok() {
         target.to_owned()
     } else {
         let pending = registry.list(project, now_us)?.pending_claims;
