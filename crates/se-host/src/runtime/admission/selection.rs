@@ -51,8 +51,8 @@ impl AdmissionContext {
     }
 
     /// The same Owner check as external seat approval, then the shared seat
-    /// narrowing. Only `session.publish_turn` borrows the seat's live lease
-    /// session; everything else acts with no session.
+    /// narrowing. Operations on the seat's own records act with no session;
+    /// every other agent operation borrows the seat's live lease session.
     fn act_as_seat(
         &self,
         owner: &Admission,

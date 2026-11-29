@@ -440,6 +440,30 @@ fn external_claim_approval_one_shot_and_agent_tool_parity() -> Check {
         None,
     )?;
 
+    // A control refusal on another agent is the operation's answer, not the
+    // end of the seat: the same capability still works afterwards.
+    let denied = h
+        .external_op(
+            &delivered.capability,
+            "agent.stop",
+            serde_json::json!({
+                "target_agent_id": h.regular_agent.as_str(),
+                "idempotency_key": "ext-stop-unrelated",
+            }),
+            Some("ext-stop-unrelated"),
+        )
+        .err()
+        .ok_or("stopping an uncontrolled agent must be refused")?;
+    // The same code a revoked seat gets, so the bridge must ask as the seat
+    // before treating it as ended.
+    assert_eq!(denied.code(), se_types::Code::CapabilityInvalid);
+    h.external_op(
+        &delivered.capability,
+        "identity.whoami",
+        serde_json::json!({}),
+        None,
+    )?;
+
     // Owner operations are refused at host admission.
     for op in ["config.list", "agent.list"] {
         let res = h.external_op(&delivered.capability, op, serde_json::json!({}), None);
