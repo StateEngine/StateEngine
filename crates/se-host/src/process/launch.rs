@@ -491,7 +491,7 @@ impl LaunchCoordinator {
             session: Sha256::digest(pin.expose()).into(),
             http: Sha256::digest(bearer.expose()).into(),
         };
-        let startup_header = self.startup_header(&plan, &work.admission, deadline).await;
+        let startup_header = self.startup_header(&plan, work, deadline).await;
         let request = HarnessRequest {
             identity: SessionIdentity {
                 project: plan.project.id.clone(),

@@ -57,26 +57,62 @@ impl SeatIdentityHeader {
     }
 }
 
+/// Bounded, path-free fault category for a startup header read.
+/// Keeps absent, unknown, unreadable, and zero distinct and never embeds raw
+/// store diagnostics or filesystem paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupReadFault {
+    Absent,
+    Unknown,
+    Unreadable,
+    TimedOut,
+    SchemaUpgradeRequired,
+    ScopeRestricted,
+}
+
+impl StartupReadFault {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Unknown => "unknown",
+            Self::Unreadable => "unreadable",
+            Self::TimedOut => "timed out",
+            Self::SchemaUpgradeRequired => "store upgrade required",
+            Self::ScopeRestricted => "scope restricted",
+        }
+    }
+}
+
+/// Authorized visibility scope of the assignment counts observed for this seat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupAssignmentScope {
+    /// Ordinary seat: only assignments assigned to this seat are visible.
+    Own,
+    /// Active project captain: all open/working/blocked assignments in the project are visible.
+    Project,
+}
+
 /// Observed unread mail count for a managed launch's startup header.
-/// Never collapses unreadable or unavailable state into zero.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Never collapses absent, unknown, or unreadable state into zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartupCount {
     Exact(u64),
-    Unavailable(String),
+    Fault(StartupReadFault),
 }
 
 /// Observed open/blocked assignments for a managed launch's startup header.
-/// Never collapses unreadable, unavailable, or truncated state into zero.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Never collapses absent, unknown, unreadable, or truncated state into zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartupAssignments {
     Observed {
+        scope: StartupAssignmentScope,
         mine_open: usize,
         mine_working: usize,
         mine_blocked: usize,
         project_total: usize,
         complete: bool,
     },
-    Unavailable(String),
+    Fault(StartupReadFault),
 }
 
 /// Compact 3-line live startup header prepended to a managed launch's initial input.
@@ -96,14 +132,36 @@ impl ManagedStartupHeader {
             "StateEngine seat: {} ({}) | Project: {} ({})",
             self.seat_name, self.agent_id, self.project_name, self.project_id
         );
-        let mail = match &self.unread_mail {
+        let mail = match self.unread_mail {
             StartupCount::Exact(n) => format!("Unread mail: {n}"),
-            StartupCount::Unavailable(reason) => {
-                format!("Unread mail: unavailable ({reason}; call stateengine_msg_list)")
+            StartupCount::Fault(fault) => {
+                format!("Unread mail: {} (call stateengine_msg_list)", fault.label())
             }
         };
-        let assignments = match &self.assignments {
+        let assignments = match self.assignments {
             StartupAssignments::Observed {
+                scope: StartupAssignmentScope::Own,
+                mine_open,
+                mine_working,
+                mine_blocked,
+                complete,
+                ..
+            } => {
+                let mine_total = mine_open + mine_working + mine_blocked;
+                if !complete {
+                    format!(
+                        "Assignments (your scope): at least {mine_total} ({mine_open} open, {mine_working} working, {mine_blocked} blocked; page incomplete, call stateengine_assignment_list)"
+                    )
+                } else if mine_total == 0 {
+                    "Assignments (your scope): none open".to_owned()
+                } else {
+                    format!(
+                        "Assignments (your scope): {mine_total} ({mine_open} open, {mine_working} working, {mine_blocked} blocked)"
+                    )
+                }
+            }
+            StartupAssignments::Observed {
+                scope: StartupAssignmentScope::Project,
                 mine_open,
                 mine_working,
                 mine_blocked,
@@ -113,22 +171,25 @@ impl ManagedStartupHeader {
                 let mine_total = mine_open + mine_working + mine_blocked;
                 if !complete {
                     format!(
-                        "Assignments: at least {mine_total} assigned to you ({mine_open} open, {mine_working} working, {mine_blocked} blocked), at least {project_total} in project (page incomplete; call stateengine_assignment_list)"
+                        "Assignments (project scope): at least {mine_total} assigned to you ({mine_open} open, {mine_working} working, {mine_blocked} blocked), at least {project_total} in project (page incomplete; call stateengine_assignment_list)"
                     )
-                } else if *project_total == 0 {
-                    "Assignments: none open in project".to_owned()
+                } else if project_total == 0 {
+                    "Assignments (project scope): none open".to_owned()
                 } else if mine_total == 0 {
                     format!(
-                        "Assignments: 0 assigned to you, {project_total} open/blocked in project"
+                        "Assignments (project scope): 0 assigned to you, {project_total} open/blocked in project"
                     )
                 } else {
                     format!(
-                        "Assignments: {mine_total} assigned to you ({mine_open} open, {mine_working} working, {mine_blocked} blocked); {project_total} total in project"
+                        "Assignments (project scope): {mine_total} assigned to you ({mine_open} open, {mine_working} working, {mine_blocked} blocked); {project_total} total in project"
                     )
                 }
             }
-            StartupAssignments::Unavailable(reason) => {
-                format!("Assignments: unavailable ({reason}; call stateengine_assignment_list)")
+            StartupAssignments::Fault(fault) => {
+                format!(
+                    "Assignments: {} (call stateengine_assignment_list)",
+                    fault.label()
+                )
             }
         };
         format!("{identity}\n{mail}\n{assignments}")
