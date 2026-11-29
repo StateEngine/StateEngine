@@ -191,7 +191,7 @@ impl ExternalBackend {
         capability: &Secret,
         operation: AnyOp,
         options: &ClientOptions,
-    ) -> Result<se_host::OperationOutput> {
+    ) -> Result<se_core::ops::AnyOutput> {
         crate::ipc::forward_owned(
             &self.endpoint,
             ClientCredential::ExternalSession(Secret::new(capability.expose().to_vec())?),
