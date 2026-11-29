@@ -196,12 +196,19 @@ impl LaunchCoordinator {
             if !wait.job.mail_pending.load(Ordering::Acquire)
                 && wait.notified.elapsed() >= Duration::from_millis(1000)
             {
-                return Ok(pending(
+                let mut result = pending(
                     wait.plan.agent.clone(),
                     wait.lifecycle.clone(),
                     latest_negative,
                     "no positive mail offer was committed after the delivery pass finished; the mail stays queued for the agent's next read",
-                ));
+                );
+                if let Ok(state) = wait.job.state.try_lock()
+                    && let Some((detail, remedy)) = unoffered_reason(&state, &wait.plan.agent.name)
+                {
+                    result.detail = Some(detail);
+                    result.remedy = Some(remedy);
+                }
+                return Ok(result);
             }
             match wait.stage.remaining() {
                 Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -215,6 +222,33 @@ impl LaunchCoordinator {
             "no positive mail offer was committed within the wait window; the mail stays queued for the agent's next read",
         ))
     }
+}
+/// Why the finished delivery pass left headless provider mail unoffered,
+/// read from the supervisor's own delivery state.
+fn unoffered_reason(state: &owned::Work, name: &str) -> Option<(String, String)> {
+    let attended = state
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.get::<crate::harness::ClaudeBinding>())
+        .is_some_and(|binding| binding.attended);
+    if state.secode.is_some() || attended {
+        return None;
+    }
+    if state.mail.flight.is_some() {
+        return Some((
+            "an earlier mail notice was offered and neither its receipt nor a read of that mail is recorded yet; newer mail is offered after that".into(),
+            format!("Wait for {name} to read its inbox, or run `se stop {name}` then `se launch {name} --resume` to offer all unread mail again."),
+        ));
+    }
+    if !state.mail.idle {
+        return Some((
+            "the provider is in the middle of a turn; mail is offered when that turn ends".into(),
+            format!(
+                "Wait for the turn to end, or run `se stop {name}` then `se launch {name} --resume` to end the turn and offer the mail; the stop interrupts its current work."
+            ),
+        ));
+    }
+    None
 }
 struct WakeWait<'a> {
     plan: &'a WakePlan,
