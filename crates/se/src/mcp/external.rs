@@ -28,7 +28,9 @@ use std::{
 struct ExternalSeatSpec {
     state_home: PathBuf,
     project_id: ProjectId,
+    project_name: Option<String>,
     agent_id: AgentId,
+    agent_name: String,
     cwd: NativePath,
     require_approval: bool,
 }
@@ -37,6 +39,7 @@ struct OpenedClaim {
     endpoint: EndpointRecord,
     project_id: ProjectId,
     agent_id: AgentId,
+    agent_name: String,
     state: Arc<Mutex<ClaimState>>,
     watcher: ClaimWatcher,
 }
@@ -97,6 +100,7 @@ impl ExternalBackend {
         let cwd = std::env::current_dir()
             .map_err(|e| se_core::scope::unreadable("current directory", &e.to_string()))?;
         let cwd = NativePath::from_local(cwd)?;
+        let project_name = project.clone();
         let project = project
             .as_deref()
             .map(|p| crate::route::select::resolve_project_selector(&state_home, p))
@@ -107,7 +111,9 @@ impl ExternalBackend {
         let spec = ExternalSeatSpec {
             state_home,
             project_id: opened.project_id,
+            project_name,
             agent_id: opened.agent_id,
+            agent_name: opened.agent_name,
             cwd,
             require_approval,
         };
@@ -409,6 +415,7 @@ fn open_claim(
         endpoint,
         project_id: opened.project_id,
         agent_id: opened.agent_id,
+        agent_name: opened.agent_name,
         state,
         watcher: ClaimWatcher { handle, retire },
     })
@@ -417,6 +424,15 @@ fn open_claim(
 impl McpBackend for ExternalBackend {
     fn is_external_seat(&self) -> bool {
         true
+    }
+
+    fn initialize_seat_identity(&self) -> Option<se_host::mcp::SeatIdentityHeader> {
+        Some(se_host::mcp::SeatIdentityHeader {
+            seat_name: self.spec.agent_name.clone(),
+            agent_id: Some(self.spec.agent_id.clone()),
+            project_name: self.spec.project_name.clone(),
+            project_id: Some(self.spec.project_id.clone()),
+        })
     }
 
     fn external_seat_approved(&self) -> bool {
