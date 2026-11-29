@@ -608,9 +608,15 @@ impl AdapterBinding for Arc<Binding> {
             capture_pending: changed,
             ..Default::default()
         };
-        match self.active_turn() {
-            Ok(turn) => observed.idle = Some(turn.is_none()),
-            Err(error) => observed.failure = Some(error.body),
+        match self.state.lock() {
+            Ok(state) => {
+                observed.idle = state.failure.is_none().then(|| state.active_turn.is_none());
+                observed.failure = state
+                    .failure
+                    .clone()
+                    .or_else(|| state.capture_overflow.clone());
+            }
+            Err(_) => observed.failure = Some(poisoned().body),
         }
         observed
     }
