@@ -169,9 +169,11 @@ impl AdmissionContext {
             self.check_generation(&phase)?;
             match pending.input() {
                 HandshakeInput::Call(hello) => match &hello.authority {
-                    PresentedAuthority::OwnerProof { .. } => {
-                        self.owner_handshake(&mut phase, pending, OwnerInventoryMode::ReadOnly)
-                    }
+                    PresentedAuthority::OwnerProof { .. } => self.owner_handshake(
+                        &mut phase,
+                        pending,
+                        OwnerInventoryMode::TolerateLivePending,
+                    ),
                     PresentedAuthority::Session(secret) => {
                         self.session(&phase, secret)?;
                         Ok(ConnectionGrant::empty())
@@ -192,9 +194,13 @@ impl AdmissionContext {
                         "the dedicated prepared launch-activation route",
                     )),
                 },
-                HandshakeInput::Stop(_) => {
-                    self.owner_handshake(&mut phase, pending, OwnerInventoryMode::Strict)
-                }
+                // Stopping the host needs no presence, and the host itself
+                // retires its own in-flight launches.
+                HandshakeInput::Stop(_) => self.owner_handshake(
+                    &mut phase,
+                    pending,
+                    OwnerInventoryMode::TolerateLivePending,
+                ),
                 HandshakeInput::Rebind(_) => Err(SeError::invalid(
                     "rebind",
                     "the dedicated native restart route",
@@ -332,8 +338,8 @@ impl AdmissionContext {
             if let Some(selection) = &selections {
                 selection.validate()?;
             }
-            let owner_mode = if se_core::admission::allows_live_pending_custody(operation.meta()) {
-                OwnerInventoryMode::ReadOnly
+            let owner_mode = if operation.tolerates_live_pending_custody() {
+                OwnerInventoryMode::TolerateLivePending
             } else {
                 OwnerInventoryMode::Strict
             };

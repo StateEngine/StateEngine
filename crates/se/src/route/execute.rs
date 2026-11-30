@@ -176,8 +176,8 @@ fn dispatch_with_cold_recovery(
     } else {
         None
     };
-    let owner_mode = if se_core::admission::allows_live_pending_custody(op.meta()) {
-        se_host::OwnerInventoryMode::ReadOnly
+    let owner_mode = if op.tolerates_live_pending_custody() {
+        se_host::OwnerInventoryMode::TolerateLivePending
     } else {
         se_host::OwnerInventoryMode::Strict
     };

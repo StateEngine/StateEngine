@@ -345,7 +345,8 @@ fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead
         &Retry::After(Duration::from_secs(1))
     );
 
-    let readonly = decode_owner_inventory_with_mode(&live_scope, OwnerInventoryMode::ReadOnly)?;
+    let readonly =
+        decode_owner_inventory_with_mode(&live_scope, OwnerInventoryMode::TolerateLivePending)?;
     assert!(readonly.has_live_pending_custody);
     assert!(readonly.records.is_empty());
 
@@ -353,9 +354,10 @@ fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead
     //    MUST still refuse with SourceUnreadable even in ReadOnly mode.
     let mut bad_containment = live_scope.clone();
     bad_containment.processes[0].identity.containment = ContainmentFact::NotLaunched;
-    let bad_err = decode_owner_inventory_with_mode(&bad_containment, OwnerInventoryMode::ReadOnly)
-        .err()
-        .ok_or("ReadOnly mode unexpectedly admitted inconsistent Scope containment")?;
+    let bad_err =
+        decode_owner_inventory_with_mode(&bad_containment, OwnerInventoryMode::TolerateLivePending)
+            .err()
+            .ok_or("Pending-tolerant mode unexpectedly admitted inconsistent Scope containment")?;
     assert_eq!(bad_err.body.code(), Code::SourceUnreadable);
 
     // 3. Live host with pending Starting Root checkpoint:
@@ -369,7 +371,8 @@ fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead
         .ok_or("Strict mode unexpectedly admitted live pending Root")?;
     assert_eq!(root_strict.body.code(), Code::StateConflict);
 
-    let root_readonly = decode_owner_inventory_with_mode(&live_root, OwnerInventoryMode::ReadOnly)?;
+    let root_readonly =
+        decode_owner_inventory_with_mode(&live_root, OwnerInventoryMode::TolerateLivePending)?;
     assert!(root_readonly.has_live_pending_custody);
     assert_eq!(root_readonly.records.len(), 1);
     assert_eq!(root_readonly.records[0].root, live_owner);
@@ -389,18 +392,20 @@ fn readonly_mode_tolerates_live_pending_custody_while_preserving_strict_and_dead
         .checked_sub(1)
         .ok_or("earlier native birth required")?;
     let (_f2, dead_scope) = scope_inventory(dead_owner)?;
-    let dead_err = decode_owner_inventory_with_mode(&dead_scope, OwnerInventoryMode::ReadOnly)
-        .err()
-        .ok_or("ReadOnly mode unexpectedly admitted dead-host unpublished Scope")?;
+    let dead_err =
+        decode_owner_inventory_with_mode(&dead_scope, OwnerInventoryMode::TolerateLivePending)
+            .err()
+            .ok_or("Pending-tolerant mode unexpectedly admitted dead-host unpublished Scope")?;
     assert_eq!(dead_err.body.code(), Code::SourceUnreadable);
     assert_eq!(dead_err.body.retry(), &Retry::Never);
 
     // 5. Corrupt custody MUST still refuse even in ReadOnly mode.
     let mut corrupt = live_scope;
     corrupt.processes[0].identity.custody.record = b"{broken".to_vec();
-    let corrupt_err = decode_owner_inventory_with_mode(&corrupt, OwnerInventoryMode::ReadOnly)
-        .err()
-        .ok_or("ReadOnly mode unexpectedly admitted corrupt custody")?;
+    let corrupt_err =
+        decode_owner_inventory_with_mode(&corrupt, OwnerInventoryMode::TolerateLivePending)
+            .err()
+            .ok_or("Pending-tolerant mode unexpectedly admitted corrupt custody")?;
     assert_eq!(corrupt_err.body.code(), Code::SourceUnreadable);
     assert_eq!(corrupt_err.body.retry(), &Retry::Never);
     Ok(())
