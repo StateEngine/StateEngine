@@ -107,13 +107,10 @@ async fn finish_owner_shutdown(
     exit: crate::runtime::HostServeExit,
     generation: api::Generation,
     exited: oneshot::Sender<Stopped>,
-    owner: std::sync::Weak<super::Generation>,
 ) {
-    // A drain shares its absolute deadline; any other stop (an external down
-    // or a failed start) uses the clean-close bound for this store.
-    let shared = owner
-        .upgrade()
-        .and_then(|generation| generation.owner_shutdown_deadline());
+    // Finish in the window the serve loop fenced with: a drain's deadline, an
+    // external stop's, or else the clean-close bound for this store.
+    let shared = exit.runtime.shutdown_deadline.clone();
     let receipt = match shared.map_or_else(
         || {
             let bound = crate::lifecycle_bound::shutdown_timeout(&exit.runtime.state_directory);
@@ -178,6 +175,9 @@ async fn run_owner(
 
     let generation = inputs.generation;
     let retained_owner = inputs.owner.clone();
+    // Readiness, including the remote listener's restore, ends by activation's deadline.
+    #[cfg(feature = "remote")]
+    let startup = inputs.deadline.clone();
     let (host, listener, stop, router) = match take_ownership(inputs).await {
         Ok(started) => started,
         Err(error) => {
@@ -194,10 +194,7 @@ async fn run_owner(
         }
     };
     #[cfg(feature = "remote")]
-    let remote_start = match support::deadline(SHUTDOWN_BUDGET) {
-        Ok(deadline) => host.restore_remote_listener(&deadline).await,
-        Err(error) => Err(error),
-    };
+    let remote_start = host.restore_remote_listener(&startup).await;
     #[cfg(not(feature = "remote"))]
     let remote_start: core::Result<()> = Ok(());
     if remote_start.is_err() {
@@ -253,7 +250,7 @@ async fn run_owner(
         served_poison.store(true, std::sync::atomic::Ordering::Release);
         served_changed.notify_waiters();
     }
-    finish_owner_shutdown(exit, generation, exited, retained_owner).await;
+    finish_owner_shutdown(exit, generation, exited).await;
 }
 
 async fn take_ownership(

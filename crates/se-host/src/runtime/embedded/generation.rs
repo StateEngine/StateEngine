@@ -182,11 +182,7 @@ impl Generation {
             Lifecycle::Ready(serving) => {
                 self.set_health(api::GenerationHealth::Draining);
                 serving.router.fenced.store(true, Ordering::Release);
-                *self
-                    .shutdown_at
-                    .lock()
-                    .map_err(|_| unavailable("owner shutdown deadline"))? = Some(deadline.at());
-                serving.stop.request();
+                serving.stop.request_by(deadline.at());
                 match pool::within(deadline, &mut serving.exited)
                     .await
                     .map_err(|e| api_error(&e))?
@@ -274,15 +270,6 @@ impl Generation {
         self.join_owner_before(deadline).await?;
         self.set_health(api::GenerationHealth::Closed);
         Ok(drained)
-    }
-    /// The drain deadline that asked the owner to stop, without the caller's cancellation.
-    pub(super) fn owner_shutdown_deadline(&self) -> Option<Deadline> {
-        let at = (*self.shutdown_at.lock().ok()?)?;
-        Some(Deadline::from_parts(
-            at,
-            at.saturating_duration_since(std::time::Instant::now()),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        ))
     }
     pub(super) async fn join_completed_owner(&self) {
         if self.quarantined.load(Ordering::Acquire) {

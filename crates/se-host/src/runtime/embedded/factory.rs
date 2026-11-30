@@ -163,8 +163,10 @@ impl EmbeddedFactory {
         key: api::IdempotencyKey,
         options: api::CallOptions,
     ) -> api::Result<api::Read<api::OpenedHost>> {
+        // Admission shares the caller's lifecycle clock; drain adds its allowance below.
         let (deadline, _cancel) =
-            support::call_deadline(&self.runtime, &options).map_err(|e| api_error(&e))?;
+            support::lifecycle_call_deadline(&self.runtime, &options, Duration::ZERO)
+                .map_err(|e| api_error(&e))?;
         let _serial = super::super::pool::within(&deadline, self.restart_gate.lock())
             .await
             .map_err(|e| api_error(&e))?;

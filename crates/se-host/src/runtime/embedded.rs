@@ -96,8 +96,6 @@ struct Generation {
     router_fence: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>>,
     faults: Mutex<std::collections::BTreeMap<&'static str, super::tasks::FaultBudget>>,
     incident: Mutex<Option<String>>,
-    /// The absolute end of the drain that asked the owner to stop, if one did.
-    shutdown_at: Mutex<Option<std::time::Instant>>,
 }
 
 struct EmbeddedHost {
@@ -183,7 +181,6 @@ impl api::HostFactory for EmbeddedFactory {
                 router_fence: Arc::new(std::sync::OnceLock::new()),
                 faults: Mutex::new(std::collections::BTreeMap::new()),
                 incident: Mutex::new(None),
-                shutdown_at: Mutex::new(None),
             });
             let generation = self.remember(generation)?;
             let host = Arc::new(EmbeddedHost { generation });
