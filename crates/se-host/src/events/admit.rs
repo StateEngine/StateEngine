@@ -104,7 +104,7 @@ pub(crate) fn admit_subscribe(
                         grant,
                         presence,
                     },
-                    crate::OwnerInventoryMode::TolerateLivePending,
+                    crate::OwnerInventoryMode::ReadOnly,
                 )?;
                 let Actor::Human(human) = admission.actor else {
                     return Err(SeError::invalid(

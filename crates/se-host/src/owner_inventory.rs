@@ -14,13 +14,34 @@ pub enum OwnerInventoryMode {
     /// Strict custody check: live-host pending launch custody refuses with
     /// retryable `StateConflict("native launch custody")`.
     Strict,
-    /// Owner calls that need no human terminal: all published records are
-    /// still verified and returned for ancestry checks, and corrupt,
-    /// unreadable, or dead-host-unpublished custody still refuses. A verified
-    /// live host's in-flight `Reservation` (no child yet), Unix `Scope` (no
-    /// child, or one paused before exec) and `Root` (returned as a record) are
-    /// tolerated; a Windows job `Scope`, whose child may already run, is not.
-    TolerateLivePending,
+    /// Read-only Owner inspection (`Effect::Read` with `HumanPolicy::Never`):
+    /// all published records are still verified and returned for ancestry
+    /// checks, and corrupt, unreadable, or dead-host-unpublished custody still
+    /// refuses; only an in-flight `Reservation` / `Scope` / `Root` owned by a
+    /// verified live host is tolerated without blocking read-only inspection.
+    ReadOnly,
+    /// Owner writes and host stop that need no human terminal: as `ReadOnly`,
+    /// but a pending `Scope` still refuses. Between scope and root the launch
+    /// can run helper processes, such as the SE Code bootstrap, that no
+    /// inventory records. A `Reservation` has no child yet and a `Root` is
+    /// returned as a verified record, so both are tolerated.
+    Write,
+}
+
+/// The custody mode for one Owner call: strict when it needs a human
+/// terminal (including through its CLI selections), otherwise the read or
+/// write tolerance of live pending custody.
+pub fn owner_mode_for(
+    operation: &se_core::ops::AnyOp,
+    selections: Option<&se_core::ops::CliSelections>,
+) -> OwnerInventoryMode {
+    if !operation.tolerates_live_pending_custody(selections) {
+        OwnerInventoryMode::Strict
+    } else if operation.meta().effect == se_core::registry::Effect::Read {
+        OwnerInventoryMode::ReadOnly
+    } else {
+        OwnerInventoryMode::Write
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -139,8 +160,8 @@ fn check_pending_owner(
         if value.identity == *owner
             && matches!(value.state, se_proc::NativeState::Running | se_proc::NativeState::Stopped))
     {
-        if mode == OwnerInventoryMode::TolerateLivePending {
-            return classify_live_pending(checkpoint, state, identity);
+        if mode != OwnerInventoryMode::Strict {
+            return classify_live_pending(checkpoint, state, identity, mode);
         }
         return Err(live_pending_conflict());
     }
@@ -189,6 +210,7 @@ fn classify_live_pending(
     checkpoint: &se_proc::Checkpoint,
     state: ProcessState,
     identity: &se_store::ProcessIdentityRecord,
+    mode: OwnerInventoryMode,
 ) -> Result<PendingOwnerDecision> {
     match &checkpoint.checkpoint {
         CheckpointKind::Reservation(_) => {
@@ -214,7 +236,9 @@ fn classify_live_pending(
             }
             // Windows spawns runnable children atomically inside the Job object
             // without a separate CheckpointKind::Root; never skip a live Job scope.
-            if matches!(scope.scope, se_proc::ScopeIdentity::WindowsJob { .. }) {
+            if mode == OwnerInventoryMode::Write
+                || matches!(scope.scope, se_proc::ScopeIdentity::WindowsJob { .. })
+            {
                 return Err(live_pending_conflict());
             }
             Ok(PendingOwnerDecision::SkipLivePending)
@@ -538,7 +562,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn live_windows_job_scope_never_skips_when_tolerating_pending() -> Result<()> {
+    fn live_windows_job_scope_never_skips_in_readonly_mode() -> Result<()> {
         let lifecycle = se_proc::LifecycleId::from_parts(1_700_000_000_001, [9; 10])
             .map_err(|e| unreadable(&e.to_string()))?;
         let agent = se_types::AgentId::from_parts(1_700_000_000_002, [8; 10])?;
@@ -598,9 +622,14 @@ mod tests {
                 observed_at_us: 1,
             },
         };
-        let err = classify_live_pending(&checkpoint, ProcessState::Starting, &identity)
-            .err()
-            .ok_or_else(|| unreadable("live WindowsJob scope unexpectedly skipped"))?;
+        let err = classify_live_pending(
+            &checkpoint,
+            ProcessState::Starting,
+            &identity,
+            OwnerInventoryMode::ReadOnly,
+        )
+        .err()
+        .ok_or_else(|| unreadable("live WindowsJob scope unexpectedly skipped"))?;
         assert_eq!(err.body.code(), se_types::Code::StateConflict);
         assert_eq!(
             err.body.retry(),

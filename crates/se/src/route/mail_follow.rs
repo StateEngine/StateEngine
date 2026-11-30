@@ -88,7 +88,7 @@ fn prepare(
         cx,
         &mut phase,
         &files,
-        se_host::OwnerInventoryMode::TolerateLivePending,
+        se_host::OwnerInventoryMode::ReadOnly,
     )?;
     if !matches!(caller.admission.actor, Actor::Human(_)) {
         phase.close().map_err(|e| store_error(&e))?;
