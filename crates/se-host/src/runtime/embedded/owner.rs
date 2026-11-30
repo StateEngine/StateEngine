@@ -32,7 +32,8 @@ pub(super) struct OwnerInputs {
     pub(super) limits: api::Limits,
     pub(super) generation: api::Generation,
     pub(super) epoch: api::HostEpoch,
-    pub(super) timeout: Duration,
+    /// Activation's absolute deadline; startup, including any migration, ends by it.
+    pub(super) deadline: crate::client::lease::Deadline,
     pub(super) resources: std::sync::Arc<std::sync::Mutex<Option<RetainedResources>>>,
     pub(super) poisoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) quarantined: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -106,9 +107,20 @@ async fn finish_owner_shutdown(
     exit: crate::runtime::HostServeExit,
     generation: api::Generation,
     exited: oneshot::Sender<Stopped>,
+    owner: std::sync::Weak<super::Generation>,
 ) {
-    let bound = crate::lifecycle_bound::shutdown_timeout(&exit.runtime.state_directory);
-    let receipt = match crate::lifecycle_bound::deadline(bound) {
+    // A drain shares its absolute deadline; any other stop (an external down
+    // or a failed start) uses the clean-close bound for this store.
+    let shared = owner
+        .upgrade()
+        .and_then(|generation| generation.owner_shutdown_deadline());
+    let receipt = match shared.map_or_else(
+        || {
+            let bound = crate::lifecycle_bound::shutdown_timeout(&exit.runtime.state_directory);
+            crate::lifecycle_bound::deadline(bound)
+        },
+        Ok,
+    ) {
         Ok(deadline) => {
             let report = exit.finish(&deadline).await;
             // Pending obligations and close errors stay unresolved;
@@ -241,7 +253,7 @@ async fn run_owner(
         served_poison.store(true, std::sync::atomic::Ordering::Release);
         served_changed.notify_waiters();
     }
-    finish_owner_shutdown(exit, generation, exited).await;
+    finish_owner_shutdown(exit, generation, exited, retained_owner).await;
 }
 
 async fn take_ownership(
@@ -253,11 +265,9 @@ async fn take_ownership(
     HostedRouter,
 )> {
     require_process_supervision()?;
-    // A pending migration backs the store up first, inside this same bound.
-    let deadline = crate::lifecycle_bound::deadline(crate::lifecycle_bound::startup_timeout(
-        inputs.timeout,
-        &inputs.home,
-    ))?;
+    // Activation already sized this bound for any pending migration.
+    let deadline = inputs.deadline.clone();
+    deadline.remaining()?;
     let poisoned = inputs.poisoned;
     let router_fence = inputs.router_fence;
     let current = support::current_epoch(inputs.epoch.generation.0, &inputs.home)?;

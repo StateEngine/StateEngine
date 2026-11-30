@@ -186,9 +186,8 @@ impl EmbeddedFactory {
         let (deadline, _lifecycle_cancel) =
             support::lifecycle_call_deadline(&self.runtime, &remaining, allowance)
                 .map_err(|e| api_error(&e))?;
-        remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
         let receipt = source
-            .drain_generation(remaining.clone(), Duration::ZERO)
+            .drain_generation(remaining.clone(), &deadline)
             .await?;
         if let api::RestartReason::Drained { receipt: expected } = &reason
             && *expected != receipt
@@ -198,8 +197,9 @@ impl EmbeddedFactory {
                 "the exact receipt retained by this generation",
             ));
         }
-        remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
-        source.close_generation(receipt, remaining).await?;
+        source
+            .close_generation(receipt, remaining, &deadline)
+            .await?;
         let next = options
             .generation
             .0

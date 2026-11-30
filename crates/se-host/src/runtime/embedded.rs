@@ -96,6 +96,8 @@ struct Generation {
     router_fence: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>>,
     faults: Mutex<std::collections::BTreeMap<&'static str, super::tasks::FaultBudget>>,
     incident: Mutex<Option<String>>,
+    /// The absolute end of the drain that asked the owner to stop, if one did.
+    shutdown_at: Mutex<Option<std::time::Instant>>,
 }
 
 struct EmbeddedHost {
@@ -181,6 +183,7 @@ impl api::HostFactory for EmbeddedFactory {
                 router_fence: Arc::new(std::sync::OnceLock::new()),
                 faults: Mutex::new(std::collections::BTreeMap::new()),
                 incident: Mutex::new(None),
+                shutdown_at: Mutex::new(None),
             });
             let generation = self.remember(generation)?;
             let host = Arc::new(EmbeddedHost { generation });
@@ -336,8 +339,7 @@ impl api::Host for EmbeddedHost {
                     let mut retained_join = super::pool::within(&deadline, self.owner_join.lock())
                         .await
                         .map_err(|e| api_error(&e))?;
-                    let inputs =
-                        self.owner_inputs(epoch, deadline.remaining().map_err(|e| api_error(&e))?);
+                    let inputs = self.owner_inputs(epoch, &deadline);
                     self.set_health(api::GenerationHealth::Activating);
                     self.activated
                         .store(true, std::sync::atomic::Ordering::Release);
@@ -497,7 +499,10 @@ impl api::Host for EmbeddedHost {
         self.protected("drain", true, async move {
             // Drain waits for the clean-close backup, which grows with the store.
             let allowance = se_store::backup_allowance(&self.config.state_home);
-            self.drain_generation(options, allowance).await
+            let (deadline, _cancel) =
+                support::lifecycle_call_deadline(&self.runtime, &options, allowance)
+                    .map_err(|e| api_error(&e))?;
+            self.drain_generation(options, &deadline).await
         })
     }
     fn close<'a>(
@@ -506,7 +511,10 @@ impl api::Host for EmbeddedHost {
         options: api::CallOptions,
     ) -> api::HostFuture<'a, api::DrainReceipt> {
         self.protected("close", true, async move {
-            self.close_generation(drained, options).await
+            let (deadline, _cancel) =
+                support::lifecycle_call_deadline(&self.runtime, &options, Duration::ZERO)
+                    .map_err(|e| api_error(&e))?;
+            self.close_generation(drained, options, &deadline).await
         })
     }
 }

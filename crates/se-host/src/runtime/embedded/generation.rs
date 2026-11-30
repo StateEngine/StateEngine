@@ -1,6 +1,6 @@
 //! Retained generation coordination, independent of any public Host object.
 use super::*;
-use crate::runtime::pool;
+use crate::{client::lease::Deadline, runtime::pool};
 use std::sync::atomic::Ordering;
 pub(super) enum OwnerJoin {
     NotStarted,
@@ -102,7 +102,9 @@ impl Generation {
             }
         }
     }
-    pub(super) fn owner_inputs(&self, epoch: api::HostEpoch, timeout: Duration) -> OwnerInputs {
+    /// The owner shares activation's absolute deadline, with its own
+    /// cancellation: the call's guard fires when activate returns.
+    pub(super) fn owner_inputs(&self, epoch: api::HostEpoch, deadline: &Deadline) -> OwnerInputs {
         OwnerInputs {
             owner: self.self_ref.clone(),
             runtime: self.runtime.clone(),
@@ -114,7 +116,7 @@ impl Generation {
             limits: self.config.limits.clone(),
             generation: self.negotiated.generation,
             epoch,
-            timeout,
+            deadline: detached(deadline),
             poisoned: Arc::clone(&self.poisoned),
             router_fence: Arc::clone(&self.router_fence),
             quarantined: Arc::clone(&self.quarantined),
@@ -145,12 +147,12 @@ impl Generation {
 }
 
 impl Generation {
-    /// `allowance` extends the caller's bound for the clean-close backup; a
-    /// restart that already carries it passes zero.
+    /// `deadline` is the caller's lifecycle bound; the owner's shutdown and the
+    /// final join share its absolute end.
     pub(super) async fn drain_generation(
         &self,
         options: api::CallOptions,
-        allowance: Duration,
+        deadline: &Deadline,
     ) -> api::Result<api::DrainReceipt> {
         if self.quarantined.load(Ordering::Acquire) {
             return Err(refused(
@@ -164,14 +166,11 @@ impl Generation {
                 "the exact negotiated generation",
             ));
         }
-        let (deadline, _cancel) =
-            support::lifecycle_call_deadline(&self.runtime, &options, allowance)
-                .map_err(|e| api_error(&e))?;
-        let mut lifecycle = pool::within(&deadline, self.lifecycle.lock())
+        let mut lifecycle = pool::within(deadline, self.lifecycle.lock())
             .await
             .map_err(|e| api_error(&e))?;
         pool::within(
-            &deadline,
+            deadline,
             self.await_ready(
                 &mut lifecycle,
                 deadline.remaining().map_err(|e| api_error(&e))?,
@@ -183,8 +182,12 @@ impl Generation {
             Lifecycle::Ready(serving) => {
                 self.set_health(api::GenerationHealth::Draining);
                 serving.router.fenced.store(true, Ordering::Release);
+                *self
+                    .shutdown_at
+                    .lock()
+                    .map_err(|_| unavailable("owner shutdown deadline"))? = Some(deadline.at());
                 serving.stop.request();
-                match pool::within(&deadline, &mut serving.exited)
+                match pool::within(deadline, &mut serving.exited)
                     .await
                     .map_err(|e| api_error(&e))?
                 {
@@ -228,9 +231,7 @@ impl Generation {
             self.set_health(api::GenerationHealth::Poisoned);
             return Ok(receipt);
         }
-        let mut remaining = options;
-        remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
-        self.join_owner(&remaining).await?;
+        self.join_owner_before(deadline).await?;
         self.set_health(api::GenerationHealth::Drained);
         Ok(receipt)
     }
@@ -243,6 +244,7 @@ impl Generation {
         &self,
         drained: api::DrainReceipt,
         options: api::CallOptions,
+        deadline: &Deadline,
     ) -> api::Result<api::DrainReceipt> {
         if self.quarantined.load(Ordering::Acquire) {
             return Err(refused(
@@ -256,12 +258,8 @@ impl Generation {
                 "the exact negotiated generation",
             ));
         }
-        // A restart hands close the remainder of its longer lifecycle bound.
-        let (deadline, _cancel) =
-            support::lifecycle_call_deadline(&self.runtime, &options, Duration::ZERO)
-                .map_err(|e| api_error(&e))?;
         {
-            let lifecycle = pool::within(&deadline, self.lifecycle.lock())
+            let lifecycle = pool::within(deadline, self.lifecycle.lock())
                 .await
                 .map_err(|e| api_error(&e))?;
             if !matches!(&*lifecycle,Lifecycle::Drained(receipt) if *receipt==drained)
@@ -273,16 +271,18 @@ impl Generation {
                 ));
             }
         }
-        let mut remaining = options;
-        remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
-        self.join_owner(&remaining).await?;
+        self.join_owner_before(deadline).await?;
         self.set_health(api::GenerationHealth::Closed);
         Ok(drained)
     }
-    async fn join_owner(&self, options: &api::CallOptions) -> api::Result<()> {
-        let (deadline, _cancel) =
-            support::call_deadline(&self.runtime, options).map_err(|e| api_error(&e))?;
-        self.join_owner_before(&deadline).await
+    /// The drain deadline that asked the owner to stop, without the caller's cancellation.
+    pub(super) fn owner_shutdown_deadline(&self) -> Option<Deadline> {
+        let at = (*self.shutdown_at.lock().ok()?)?;
+        Some(Deadline::from_parts(
+            at,
+            at.saturating_duration_since(std::time::Instant::now()),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ))
     }
     pub(super) async fn join_completed_owner(&self) {
         if self.quarantined.load(Ordering::Acquire) {
@@ -459,4 +459,12 @@ impl Generation {
             }
         })
     }
+}
+/// The same absolute end as `deadline`, with a cancellation of its own.
+fn detached(deadline: &Deadline) -> Deadline {
+    Deadline::from_parts(
+        deadline.at(),
+        deadline.budget(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
 }

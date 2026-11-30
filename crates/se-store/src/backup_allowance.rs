@@ -2,11 +2,7 @@
 //! of a large store may need. Runtime start and stop share it. This is a
 //! best-effort estimate read outside the runtime lease; it only sizes a wait.
 use crate::connection;
-use std::{
-    io::{ErrorKind, Read as _},
-    path::Path,
-    time::Duration,
-};
+use std::{io::ErrorKind, path::Path, time::Duration};
 
 /// Sustained rate assumed for copy, validation and digests on a busy disk. A
 /// steady-state backup of 1 GiB measured about 45 MiB/s on a contended NVMe disk.
@@ -37,22 +33,25 @@ pub fn backup_allowance(state_directory: &Path) -> Duration {
 
 /// The backup allowance when this build must migrate the store before serving
 /// it, because the pre-migration backup runs inside startup; otherwise zero.
-/// The schema comes from the database header, which costs microseconds rather
-/// than a connection. A WAL write can leave it older than the store, never newer,
-/// so a stale or unreadable header only extends the wait.
+/// Nothing is opened unless the database is a regular file. The schema is then
+/// read through SQLite's own no-follow connection: closing a plain descriptor
+/// would drop every POSIX lock this process holds on the database. A schema
+/// that cannot be read is treated as needing migration.
 pub fn migration_allowance(state_directory: &Path) -> Duration {
     let path = state_directory.join("state.db");
-    match header_schema(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Duration::ZERO,
-        Ok(Some(version)) if version >= connection::SCHEMA => Duration::ZERO,
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Duration::ZERO,
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return BACKUP_ALLOWANCE_CAP,
+    }
+    let schema = connection::connect(&path, false, Duration::ZERO)
+        .ok()
+        .and_then(|c| {
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                .ok()
+        });
+    match schema {
+        Some(version) if version >= connection::SCHEMA => Duration::ZERO,
         _ => backup_allowance(state_directory),
     }
-}
-/// SQLite stores `user_version` big-endian at bytes 60..64 of its 100-byte header.
-fn header_schema(path: &Path) -> std::io::Result<Option<u32>> {
-    let mut header = [0u8; 100];
-    std::fs::File::open(path)?.read_exact(&mut header)?;
-    Ok(header
-        .starts_with(b"SQLite format 3\0")
-        .then(|| u32::from_be_bytes([header[60], header[61], header[62], header[63]])))
 }
