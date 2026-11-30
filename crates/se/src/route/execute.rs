@@ -176,7 +176,7 @@ fn dispatch_with_cold_recovery(
     } else {
         None
     };
-    let owner_mode = if op.tolerates_live_pending_custody() {
+    let owner_mode = if op.tolerates_live_pending_custody(Some(&cx.selections)) {
         se_host::OwnerInventoryMode::TolerateLivePending
     } else {
         se_host::OwnerInventoryMode::Strict

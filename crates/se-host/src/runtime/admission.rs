@@ -338,7 +338,7 @@ impl AdmissionContext {
             if let Some(selection) = &selections {
                 selection.validate()?;
             }
-            let owner_mode = if operation.tolerates_live_pending_custody() {
+            let owner_mode = if operation.tolerates_live_pending_custody(selections.as_ref()) {
                 OwnerInventoryMode::TolerateLivePending
             } else {
                 OwnerInventoryMode::Strict
