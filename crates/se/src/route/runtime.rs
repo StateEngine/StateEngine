@@ -290,7 +290,8 @@ pub fn down<R: se_store::ReadStore>(
                 down_live(files, reader, &endpoint, input, options)
             }
             se_host::EndpointRoute::Start { recovery } => {
-                // The recovery host may migrate before it stops with a clean close.
+                // The recovery host may migrate, then stops with a clean close: both
+                // allowances share one clock, still capped at the 300 s lifecycle limit.
                 let mut options = options;
                 options.timeout = se_host::lifecycle_bound::shutdown_timeout(&cx.home)
                     + se_store::migration_allowance(&cx.home);

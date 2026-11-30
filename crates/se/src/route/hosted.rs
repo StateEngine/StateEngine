@@ -24,8 +24,15 @@ fn forward_once<R: se_store::ReadStore>(
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<AnyOutput> {
     let options = execute::options();
-    let bound = Deadline::from_options(&options)?;
     let automatic = operation.meta().runtime == RuntimeNeed::HostAutoStart;
+    // Automatic startup may migrate the store first, like explicit se up; only
+    // this rendezvous gets the allowance, never the forwarded call below.
+    let bound = if automatic {
+        let startup = se_host::lifecycle_bound::startup_timeout(options.timeout, &cx.home);
+        se_host::lifecycle_bound::deadline(startup)?
+    } else {
+        Deadline::from_options(&options)?
+    };
     let target = if automatic {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {

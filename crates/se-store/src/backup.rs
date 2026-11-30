@@ -217,7 +217,12 @@ fn alongside_retained_checks<T>(
             .map(|entry| scope.spawn(move || verify_retained(files, root, entry, deadline)))
             .collect::<Vec<_>>();
         let done = work();
-        let verified = checks.into_iter().try_for_each(joined);
+        // Join every worker, so each failure is reported and none outlives the
+        // scope; staging cleanup runs only after all of them have finished.
+        let mut verified = Ok(());
+        for check in checks {
+            verified = both(verified, joined(check)).map(|((), ())| ());
+        }
         both(done, verified).map(|(value, ())| value)
     })
 }

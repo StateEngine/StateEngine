@@ -312,8 +312,11 @@ impl api::Host for EmbeddedHost {
                     "the generation this open negotiated",
                 ));
             }
+            // A pending migration backs the store up before the owner is ready.
+            let allowance = se_store::migration_allowance(&self.config.state_home);
             let (deadline, _cancel) =
-                support::call_deadline(&self.runtime, &options).map_err(|e| api_error(&e))?;
+                support::lifecycle_call_deadline(&self.runtime, &options, allowance)
+                    .map_err(|e| api_error(&e))?;
             let mut lifecycle = super::pool::within(&deadline, self.lifecycle.lock())
                 .await
                 .map_err(|e| api_error(&e))?;
@@ -492,7 +495,9 @@ impl api::Host for EmbeddedHost {
     }
     fn drain<'a>(&'a self, options: api::CallOptions) -> api::HostFuture<'a, api::DrainReceipt> {
         self.protected("drain", true, async move {
-            self.drain_generation(options).await
+            // Drain waits for the clean-close backup, which grows with the store.
+            let allowance = se_store::backup_allowance(&self.config.state_home);
+            self.drain_generation(options, allowance).await
         })
     }
     fn close<'a>(

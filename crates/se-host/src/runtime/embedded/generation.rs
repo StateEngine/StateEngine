@@ -145,9 +145,12 @@ impl Generation {
 }
 
 impl Generation {
+    /// `allowance` extends the caller's bound for the clean-close backup; a
+    /// restart that already carries it passes zero.
     pub(super) async fn drain_generation(
         &self,
         options: api::CallOptions,
+        allowance: Duration,
     ) -> api::Result<api::DrainReceipt> {
         if self.quarantined.load(Ordering::Acquire) {
             return Err(refused(
@@ -162,7 +165,8 @@ impl Generation {
             ));
         }
         let (deadline, _cancel) =
-            support::call_deadline(&self.runtime, &options).map_err(|e| api_error(&e))?;
+            support::lifecycle_call_deadline(&self.runtime, &options, allowance)
+                .map_err(|e| api_error(&e))?;
         let mut lifecycle = pool::within(&deadline, self.lifecycle.lock())
             .await
             .map_err(|e| api_error(&e))?;
@@ -252,8 +256,10 @@ impl Generation {
                 "the exact negotiated generation",
             ));
         }
+        // A restart hands close the remainder of its longer lifecycle bound.
         let (deadline, _cancel) =
-            support::call_deadline(&self.runtime, &options).map_err(|e| api_error(&e))?;
+            support::lifecycle_call_deadline(&self.runtime, &options, Duration::ZERO)
+                .map_err(|e| api_error(&e))?;
         {
             let lifecycle = pool::within(&deadline, self.lifecycle.lock())
                 .await

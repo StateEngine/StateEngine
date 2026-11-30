@@ -178,9 +178,18 @@ impl EmbeddedFactory {
             AdmittedRestart::AlreadyOpened(opened) => return Ok(opened),
             AdmittedRestart::Proceed(source) => source,
         };
+        // Drain and reopen wait for the clean-close backup, which grows with
+        // the store; the rest of the caller's bound carries that allowance once.
         let mut remaining = options.clone();
         remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
-        let receipt = source.drain_generation(remaining.clone()).await?;
+        let allowance = se_store::backup_allowance(&source.config.state_home);
+        let (deadline, _lifecycle_cancel) =
+            support::lifecycle_call_deadline(&self.runtime, &remaining, allowance)
+                .map_err(|e| api_error(&e))?;
+        remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
+        let receipt = source
+            .drain_generation(remaining.clone(), Duration::ZERO)
+            .await?;
         if let api::RestartReason::Drained { receipt: expected } = &reason
             && *expected != receipt
         {
